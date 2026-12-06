@@ -6,7 +6,15 @@ const router = require("express").Router();
 const pool = require("../db");
 const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
-const { runInPlatform } = require("../lib/tenant-context");
+const { runInPlatform, runInHospital } = require("../lib/tenant-context");
+const {
+  exportSetup,
+  importSetup,
+  mergeSetupPreview,
+  TransferError,
+} = require("../lib/hospital-setup-transfer");
+const { createSchedulingConfigurationService } = require("../lib/scheduling-configuration-service");
+const schedulingService = createSchedulingConfigurationService(pool);
 const { validateHospitalSetup } = require("../lib/hospital-setup");
 const { LAGOON_HOSPITAL_ID } = require("../lib/hospital-defaults");
 const { sendMail, portalUrl } = require("../lib/mailer");
@@ -408,6 +416,101 @@ router.put(
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     res.json(result.hospital);
+  }),
+);
+
+// Download a hospital's setup (settings, roles, wards, scheduling rules and role
+// leave entitlements, never staff or rota data) to recreate it elsewhere, for
+// example on live after configuring it on test.
+router.get(
+  "/:id/setup-export",
+  superAdmin,
+  wrap(async (req, res) => {
+    if (!UUID.test(req.params.id)) return res.status(400).json({ error: "Invalid hospital" });
+    try {
+      const file = await runInHospital(
+        req.params.id,
+        () => exportSetup(pool, req.params.id, SETUP_KEYS),
+        req.user.userId,
+      );
+      res.json(file);
+    } catch (error) {
+      if (error instanceof TransferError)
+        return res.status(error.status).json({ error: error.message });
+      throw error;
+    }
+  }),
+);
+
+// Import requests send { file, resolutions, dryRun } (a bare setup file is also
+// accepted). resolutions: { [conflict key]: "live" | "test" }.
+function importBody(body) {
+  if (body?.format) return { file: body, resolutions: {}, dryRun: false };
+  const resolutions =
+    body?.resolutions && typeof body.resolutions === "object" ? body.resolutions : {};
+  return { file: body?.file, resolutions, dryRun: body?.dryRun === true };
+}
+
+// The setup wizard's values for importing a file into an existing hospital: its
+// current settings with only the file's changes since the previous import.
+router.post(
+  "/:id/setup-merge",
+  superAdmin,
+  wrap(async (req, res) => {
+    if (!UUID.test(req.params.id)) return res.status(400).json({ error: "Invalid hospital" });
+    try {
+      res.json(
+        await runInHospital(
+          req.params.id,
+          () => {
+            const { file, resolutions } = importBody(req.body);
+            return mergeSetupPreview(pool, req.params.id, file, SETUP_KEYS, resolutions);
+          },
+          req.user.userId,
+        ),
+      );
+    } catch (error) {
+      if (error instanceof TransferError)
+        return res.status(error.status).json({ error: error.message });
+      throw error;
+    }
+  }),
+);
+
+// Write a setup file's wards, scheduling rules and role leave entitlements into
+// this hospital. The wizard settings and roles are saved first through the
+// setup wizard (create or PUT /:id/setup), so sites and roles already exist.
+router.post(
+  "/:id/setup-import",
+  superAdmin,
+  wrap(async (req, res) => {
+    if (!UUID.test(req.params.id)) return res.status(400).json({ error: "Invalid hospital" });
+    const { rows } = await platform(req, () =>
+      pool.query("SELECT id FROM hospitals WHERE id = $1", [req.params.id]),
+    );
+    if (!rows[0]) return res.status(404).json({ error: "Hospital not found" });
+    try {
+      const result = await runInHospital(
+        req.params.id,
+        () =>
+          importSetup({
+            pool,
+            service: schedulingService,
+            userId: req.user.userId,
+            ...importBody(req.body),
+          }),
+        req.user.userId,
+      );
+      res.json(result);
+    } catch (error) {
+      if (error instanceof TransferError)
+        return res.status(error.status).json({
+          error: error.message,
+          ...(error.errors ? { errors: error.errors } : {}),
+          ...(error.conflicts ? { conflicts: error.conflicts } : {}),
+        });
+      throw error;
+    }
   }),
 );
 

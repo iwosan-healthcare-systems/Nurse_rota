@@ -144,10 +144,14 @@ type WardRecord = {
   id: string;
   name: string;
   facility?: string | null;
-  min_morning_nurses: number;
-  min_morning_na: number;
-  min_night_nurses: number;
-  min_night_na: number;
+  // Minimum staff on duty per shift, from the site's scheduling rules (GET /wards).
+  staffing:
+    | {
+        code: string;
+        nurse: { min: number; max: number };
+        na: { min: number; max: number };
+      }[]
+    | null;
 };
 
 type LeaveRequest = {
@@ -224,9 +228,9 @@ function NurseDashboard() {
     enabled: !!nurseId,
     queryFn: () =>
       api
-        .get<
-          Assignment[]
-        >(`/shift-assignments?nurse_id=${nurseId}&shift_date=${today}&status=published&limit=1&include_shift_definition=true`)
+        .get<Assignment[]>(
+          `/shift-assignments?nurse_id=${nurseId}&shift_date=${today}&status=published&limit=1&include_shift_definition=true`,
+        )
         .then((arr) => arr[0] ?? null),
   });
 
@@ -294,9 +298,9 @@ function NurseDashboard() {
     queryFn: async () => {
       const { start, end } = livePeriod!;
       const rows = await api
-        .get<
-          AssignmentDefinition[]
-        >(`/shift-assignments?nurse_id=${nurseId}&from=${start}&to=${end}&status=published&include_shift_definition=true`)
+        .get<AssignmentDefinition[]>(
+          `/shift-assignments?nurse_id=${nurseId}&from=${start}&to=${end}&status=published&include_shift_definition=true`,
+        )
         .catch(() => []);
       return { periodEnd: end, rows };
     },
@@ -1245,8 +1249,15 @@ function WardSafetyCard({ wards }: { wards: WardRecord[] }) {
             <div key={w.id} className="text-xs pb-1.5 border-b last:border-b-0 last:pb-0">
               <p className="font-medium truncate">{w.name}</p>
               <p className="text-muted-foreground tabular-nums">
-                AM: {w.min_morning_nurses}N+I · {w.min_morning_na}NA &nbsp;·&nbsp; PM:{" "}
-                {w.min_night_nurses}N+I · {w.min_night_na}NA
+                {w.staffing?.length
+                  ? w.staffing
+                      .map((s) => {
+                        const n = (r: { min: number; max: number }) =>
+                          r.min === r.max ? r.min : `${r.min}–${r.max}`;
+                        return `${s.code}: ${n(s.nurse)}N · ${n(s.na)}NA`;
+                      })
+                      .join("  ·  ")
+                  : "No staffing requirements set"}
               </p>
             </div>
           ))}

@@ -1,5 +1,7 @@
 const { createHash } = require("node:crypto");
 const { persistRotaDraft, DraftConflict } = require("./persist-rota-draft");
+// Wards' copied minimum columns follow the saved requirements.
+const { syncWardMinimums } = require("./ward-staffing");
 const { createPolicyService, isLiveCompatible } = require("./scheduling-policy");
 const { periodFor, daysInclusive } = require("./rota-periods");
 const {
@@ -532,6 +534,7 @@ function createSchedulingConfigurationService(pool) {
           [facility.organization_id, facilityId, JSON.stringify(configuration), userId],
         );
         await audit(db, userId, "Scheduling configuration draft created", rows[0]);
+        await syncWardMinimums(db, facility.legacy_facility, configuration);
         if (!apply) return describe(rows[0]);
         return {
           ...describe(rows[0]),
@@ -562,6 +565,7 @@ function createSchedulingConfigurationService(pool) {
           [JSON.stringify(body.configuration), userId, versionId, facilityId],
         );
         await audit(db, userId, "Scheduling configuration draft updated", result.rows[0]);
+        await syncWardMinimums(db, facility.legacy_facility, body.configuration);
         if (!apply) return describe(result.rows[0]);
         return {
           ...describe(result.rows[0]),

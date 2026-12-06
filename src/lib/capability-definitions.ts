@@ -42,7 +42,7 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
   { key: "edit_target_hours", label: "Set Staff Target Hours", roles: ["admin", "cno"] },
   {
     key: "manage_wards",
-    label: "Manage Wards & Staffing Ratios",
+    label: "Manage Wards (add, rename, remove)",
     roles: ["admin", "cno"],
   },
   {

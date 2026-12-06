@@ -1,8 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { PageHeader } from "@/components/PageHeader";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { useMemo, useState, useId } from "react";
+import { useMemo, useState } from "react";
 import { Building2, Plus, Trash2, Loader2, Pencil } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import { EmptyState } from "@/components/EmptyState";
@@ -34,10 +34,15 @@ type Ward = {
   id: string;
   name: string;
   facility: string | null;
-  min_morning_nurses: number;
-  min_morning_na: number;
-  min_night_nurses: number;
-  min_night_na: number;
+  /** From the site's scheduling rules; null when the site has no saved rules yet. */
+  staffing: StaffingLine[] | null;
+};
+// A ward's minimum staff on duty for one shift, across the week (GET /wards).
+type StaffingLine = {
+  code: string;
+  name: string;
+  nurse: { min: number; max: number };
+  na: { min: number; max: number };
 };
 
 type StaffFacilityRow = {
@@ -53,7 +58,8 @@ function refreshWardQueries(qc: ReturnType<typeof useQueryClient>) {
 }
 
 function WardsPage() {
-  const { canManageWards, nurseFacility, isAdmin, activeRole } = useAuth();
+  const { canManageWards, canViewSchedulingConfiguration, nurseFacility, isAdmin, activeRole } =
+    useAuth();
   const qc = useQueryClient();
   const [showAdd, setShowAdd] = useState(false);
   const [editingWard, setEditingWard] = useState<Ward | null>(null);
@@ -128,8 +134,8 @@ function WardsPage() {
   return (
     <div>
       <PageHeader
-        title="Wards & Safety Rules"
-        subtitle="Minimum staffing rules enforced by the rota engine"
+        title="Wards"
+        subtitle="The wards at each site. Minimum staffing for each ward is set on the Scheduling page (Ward requirements), which the rota engine uses."
         actions={
           canManageWards &&
           selectedFacility && (
@@ -186,7 +192,7 @@ function WardsPage() {
           description={
             canManageWards
               ? selectedFacility
-                ? "Add wards to define minimum staffing rules for this facility or branch."
+                ? "Add the wards at this facility or branch, then set their staffing on the Scheduling page."
                 : "Select a facility before adding wards."
               : "Ask an administrator to configure wards."
           }
@@ -211,6 +217,7 @@ function WardsPage() {
               ward={w}
               showFacility={!selectedFacility}
               canManage={canManageWards}
+              canViewScheduling={canViewSchedulingConfiguration}
               onEdit={() => setEditingWard(w)}
               onDelete={() => del(w)}
             />
@@ -230,20 +237,25 @@ function WardsPage() {
   );
 }
 
+// "2" when every day needs the same number, "1–3" when it varies by weekday.
+const staffCount = ({ min, max }: { min: number; max: number }) =>
+  min === max ? String(min) : `${min}–${max}`;
+
 function WardCard({
   ward: w,
   showFacility,
   canManage,
+  canViewScheduling,
   onEdit,
   onDelete,
 }: {
   ward: Ward;
   showFacility: boolean;
   canManage: boolean;
+  canViewScheduling: boolean;
   onEdit: () => void;
   onDelete: () => void;
 }) {
-  const nightOnly = w.min_night_nurses === 0 && w.min_night_na === 0;
   return (
     <div className="bg-card border rounded-xl p-5 shadow-soft">
       <div className="flex items-start justify-between gap-2">
@@ -277,27 +289,49 @@ function WardCard({
           </div>
         )}
       </div>
-      <div className="grid grid-cols-2 gap-3 mt-4">
-        <div className="border rounded-lg p-3">
-          <p className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
-            Morning min
+      {/* View only: staffing is set in the site's scheduling rules, which the rota engine uses. */}
+      <div className="mt-4 space-y-1.5">
+        <p className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
+          Minimum staff on duty
+        </p>
+        {w.staffing === null ? (
+          <p className="text-xs text-muted-foreground">
+            This site has no saved scheduling rules yet.
           </p>
-          <p className="text-sm font-semibold mt-1">
-            {w.min_morning_nurses}N · {w.min_morning_na}NA
+        ) : w.staffing.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No requirements set for this ward yet.</p>
+        ) : (
+          <ul className="space-y-1">
+            {w.staffing.map((s) => (
+              <li
+                key={s.code}
+                className="flex items-baseline justify-between gap-2 border rounded-md px-2.5 py-1.5"
+              >
+                <span className="text-xs font-medium truncate">
+                  {s.name} <span className="text-muted-foreground">({s.code})</span>
+                </span>
+                <span className="text-xs font-semibold tabular-nums whitespace-nowrap">
+                  {staffCount(s.nurse)}N · {staffCount(s.na)}NA
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {w.staffing?.some((s) => s.nurse.min !== s.nurse.max || s.na.min !== s.na.max) && (
+          <p className="text-[11px] text-muted-foreground">
+            A range means the minimum differs by day of the week.
           </p>
-        </div>
-        <div className="border rounded-lg p-3">
-          <p className="text-[10px] uppercase tracking-wide text-muted-foreground font-medium">
-            Night min
-          </p>
-          {nightOnly ? (
-            <p className="text-sm font-semibold mt-1 text-muted-foreground">Morning only</p>
+        )}
+        <p className="text-[11px] text-muted-foreground">
+          Set on{" "}
+          {canViewScheduling ? (
+            <Link to="/scheduling" className="font-medium text-primary hover:underline">
+              Scheduling → Ward requirements
+            </Link>
           ) : (
-            <p className="text-sm font-semibold mt-1">
-              {w.min_night_nurses}N · {w.min_night_na}NA
-            </p>
+            "the Scheduling page"
           )}
-        </div>
+        </p>
       </div>
     </div>
   );
@@ -306,13 +340,7 @@ function WardCard({
 function AddWardModal({ facility, onClose }: { facility: string; onClose: () => void }) {
   const qc = useQueryClient();
   const selectedFacility = facility.trim();
-  const [form, setForm] = useState({
-    name: "",
-    min_morning_nurses: 2,
-    min_morning_na: 1,
-    min_night_nurses: 2,
-    min_night_na: 1,
-  });
+  const [form, setForm] = useState({ name: "" });
   const [busy, setBusy] = useState(false);
 
   async function submit(e: React.FormEvent<HTMLFormElement>) {
@@ -366,28 +394,10 @@ function AddWardModal({ facility, onClose }: { facility: string; onClose: () => 
             className={inputCls}
           />
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <NumField
-            label="AM Nurses"
-            value={form.min_morning_nurses}
-            onChange={(v) => setForm({ ...form, min_morning_nurses: v })}
-          />
-          <NumField
-            label="AM NA"
-            value={form.min_morning_na}
-            onChange={(v) => setForm({ ...form, min_morning_na: v })}
-          />
-          <NumField
-            label="PM Nurses"
-            value={form.min_night_nurses}
-            onChange={(v) => setForm({ ...form, min_night_nurses: v })}
-          />
-          <NumField
-            label="PM NA"
-            value={form.min_night_na}
-            onChange={(v) => setForm({ ...form, min_night_na: v })}
-          />
-        </div>
+        <p className="text-xs text-muted-foreground">
+          After adding the ward, set its minimum staffing on the Scheduling page (Ward
+          requirements).
+        </p>
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
@@ -427,10 +437,6 @@ function EditWardModal({
   const [form, setForm] = useState({
     name: ward.name,
     facility: ward.facility ?? "",
-    min_morning_nurses: ward.min_morning_nurses,
-    min_morning_na: ward.min_morning_na,
-    min_night_nurses: ward.min_night_nurses,
-    min_night_na: ward.min_night_na,
   });
   const [busy, setBusy] = useState(false);
 
@@ -493,28 +499,13 @@ function EditWardModal({
             ))}
           </select>
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <NumField
-            label="AM Nurses"
-            value={form.min_morning_nurses}
-            onChange={(v) => setForm({ ...form, min_morning_nurses: v })}
-          />
-          <NumField
-            label="AM NA"
-            value={form.min_morning_na}
-            onChange={(v) => setForm({ ...form, min_morning_na: v })}
-          />
-          <NumField
-            label="PM Nurses"
-            value={form.min_night_nurses}
-            onChange={(v) => setForm({ ...form, min_night_nurses: v })}
-          />
-          <NumField
-            label="PM NA"
-            value={form.min_night_na}
-            onChange={(v) => setForm({ ...form, min_night_na: v })}
-          />
-        </div>
+        {form.facility !== (ward.facility ?? "") && (
+          <p className="text-xs text-amber-700 dark:text-amber-400">
+            Moving the ward removes its staffing requirements and pattern from{" "}
+            {ward.facility || "its current site"}&apos;s scheduling rules. Set them again for the
+            new site on the Scheduling page.
+          </p>
+        )}
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
@@ -533,32 +524,5 @@ function EditWardModal({
         </div>
       </form>
     </Modal>
-  );
-}
-
-function NumField({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: number;
-  onChange: (v: number) => void;
-}) {
-  const id = useId();
-  return (
-    <div>
-      <label htmlFor={id} className="text-[11px] font-medium text-muted-foreground">
-        {label}
-      </label>
-      <input
-        id={id}
-        type="number"
-        min={0}
-        value={value}
-        onChange={(e) => onChange(parseInt(e.target.value) || 0)}
-        className="w-full h-9 px-2 rounded-md border bg-card text-sm outline-none focus:ring-2 focus:ring-ring"
-      />
-    </div>
   );
 }

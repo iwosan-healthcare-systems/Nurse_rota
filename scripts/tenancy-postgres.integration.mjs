@@ -215,6 +215,8 @@ test("hospital row-level security isolates tenant data", async (t) => {
         "../lib/tenant-context": tenant,
         "../lib/hospital-setup": require("./lib/hospital-setup"),
         "../lib/hospital-defaults": require("./lib/hospital-defaults"),
+        "../lib/hospital-setup-transfer": require("./lib/hospital-setup-transfer"),
+        "../lib/scheduling-configuration-service": require("./lib/scheduling-configuration-service"),
         "../lib/mailer": { sendMail: async () => {}, portalUrl: () => "" },
       };
       const { requireAuth } = load("middleware/auth.js", deps);
@@ -222,6 +224,15 @@ test("hospital row-level security isolates tenant data", async (t) => {
       const server = express();
       server.use(express.json());
       server.use("/api/hospitals", requireAuth, load("routes/hospitals.js", deps));
+      server.use(
+        "/api/wards",
+        requireAuth,
+        load("routes/wards.js", {
+          ...deps,
+          "../middleware/capability": load("middleware/capability.js", deps),
+          "../lib/ward-staffing": require("./lib/ward-staffing"),
+        }),
+      );
       server.use(
         "/api/auth",
         load("routes/auth.js", {
@@ -413,6 +424,97 @@ test("hospital row-level security isolates tenant data", async (t) => {
           )
         ).rows[0].id;
         assert.equal((await call(nurseUser, "/mine", { hospital: other })).status, 403);
+
+        // Setup export/import between environments: super admins only, by name not id.
+        await tenant.runInHospital(third.id, () =>
+          app.query(
+            "INSERT INTO wards(name,facility,min_morning_nurses) VALUES ('Ward A','Main',2)",
+          ),
+        );
+        const exported = await call(lagoonAdmin, `/${third.id}/setup-export`);
+        assert.equal(exported.status, 200);
+        const setupFile = await exported.json();
+        assert.equal(setupFile.format, "nrota-hospital-setup");
+        assert.equal(setupFile.settings.min_password_length, 10);
+        assert.deepEqual(
+          setupFile.wards.map((w) => `${w.facility}/${w.name}/${w.min_morning_nurses}`),
+          ["Main/Ward A/undefined"],
+        );
+        assert.equal((await call(nurseUser, `/${third.id}/setup-export`)).status, 403);
+        assert.equal(
+          (await call(nurseUser, `/${other}/setup-import`, { method: "POST", body: setupFile }))
+            .status,
+          403,
+        );
+        const importedSetup = await call(lagoonAdmin, `/${other}/setup-import`, {
+          method: "POST",
+          body: setupFile,
+        });
+        const importedBody = await importedSetup.json();
+        assert.equal(importedSetup.status, 200, JSON.stringify(importedBody));
+        assert.equal(importedBody.wardsAdded, 1);
+        const otherWards = await tenant.runInHospital(other, () =>
+          app.query("SELECT name FROM wards WHERE name = 'Ward A'"),
+        );
+        assert.equal(otherWards.rowCount, 1, "Imported into the chosen hospital");
+        // Wards are names only; staffing is viewed from the scheduling rules.
+        const wardsUrl = base.replace("/api/hospitals", "/api/wards");
+        const wardCall = (path, { method = "GET", body } = {}) =>
+          fetch(wardsUrl + path, {
+            method,
+            headers: {
+              authorization: `Bearer ${token(lagoonAdmin)}`,
+              "content-type": "application/json",
+              "x-hospital-id": third.id,
+            },
+            body: body ? JSON.stringify(body) : undefined,
+          });
+        const added = await wardCall("", {
+          method: "POST",
+          body: { name: " Ward B ", facility: "Main", min_morning_nurses: 5 },
+        });
+        assert.equal(added.status, 201);
+        const wardB = await added.json();
+        assert.equal(wardB.name, "Ward B");
+        assert.equal(wardB.min_morning_nurses, 0, "Staffing is not set on the ward");
+        const listed = await (await wardCall("")).json();
+        assert.equal(
+          listed.find((w) => w.name === "Ward B").staffing,
+          null,
+          "No saved scheduling rules at this site yet",
+        );
+        assert.equal(
+          (await wardCall(`/${wardB.id}`, { method: "PATCH", body: { min_morning_nurses: 4 } }))
+            .status,
+          400,
+          "Minimums cannot be edited on the Wards page",
+        );
+        const renamed = await wardCall(`/${wardB.id}`, {
+          method: "PATCH",
+          body: { name: "Ward C" },
+        });
+        assert.equal((await renamed.json()).name, "Ward C");
+        assert.equal((await wardCall(`/${wardB.id}`, { method: "DELETE" })).status, 200);
+        const mergedSetup = await call(lagoonAdmin, `/${other}/setup-merge`, {
+          method: "POST",
+          body: setupFile,
+        });
+        assert.equal(mergedSetup.status, 200);
+        assert.ok((await mergedSetup.json()).previousImport, "The import was remembered");
+        assert.equal(
+          (await call(nurseUser, `/${other}/setup-merge`, { method: "POST", body: setupFile }))
+            .status,
+          403,
+        );
+        assert.equal(
+          (
+            await call(lagoonAdmin, `/${other}/setup-import`, {
+              method: "POST",
+              body: { format: "other" },
+            })
+          ).status,
+          400,
+        );
         assert.equal(
           (await call(nurseUser, `/${other}/members/${nurseUser}`, { method: "PUT" })).status,
           403,

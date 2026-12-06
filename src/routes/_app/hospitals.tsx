@@ -11,6 +11,7 @@ import {
   Settings2,
   Power,
   Trash2,
+  Download,
 } from "lucide-react";
 import { PageHeader } from "@/components/PageHeader";
 import { Button } from "@/components/ui/button";
@@ -113,6 +114,37 @@ function HospitalsPage() {
       refresh();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Action failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+  // Save the hospital's setup as a file to import on another environment.
+  async function exportSetup(h: Hospital) {
+    setBusy(true);
+    try {
+      const file = await api.get<{ scheduling: unknown[]; wards: unknown[] }>(
+        `/hospitals/${h.id}/setup-export`,
+      );
+      const day = new Date().toLocaleDateString("en-CA");
+      const slug = h.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(file, null, 2)], { type: "application/json" }),
+      );
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${slug || "hospital"}-setup-${day}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast.success(
+        `Setup exported: ${file.wards.length} wards, scheduling rules for ${file.scheduling.length} site${file.scheduling.length === 1 ? "" : "s"}`,
+      );
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not export the setup");
     } finally {
       setBusy(false);
     }
@@ -311,6 +343,15 @@ function HospitalsPage() {
                     </Button>
                     <Button size="sm" variant="outline" onClick={() => setEditingSetup(h.id)}>
                       <Settings2 className="mr-1 h-3.5 w-3.5" /> Edit setup
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      title="Download this hospital's settings, roles, wards and scheduling rules to set it up in another environment"
+                      onClick={() => void exportSetup(h)}
+                    >
+                      <Download className="mr-1 h-3.5 w-3.5" /> Export setup
                     </Button>
                     {h.id !== PILOT_HOSPITAL_ID && (
                       <Button

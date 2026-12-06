@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, Trash2, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ApiError, api } from "@/lib/api";
 import { useAuth, type AppRole } from "@/lib/auth-context";
@@ -94,6 +94,71 @@ type SavedSetup = {
     capabilities?: { key: string; roles: string[] }[];
     menu_permissions?: Record<string, string[]>;
   };
+};
+
+// A file from Hospitals → Export setup (nurse-api/lib/hospital-setup-transfer.js).
+const SETUP_FORMAT = "nrota-hospital-setup";
+type SetupFile = {
+  format: string;
+  version: number;
+  exportedAt: string;
+  hospital: { name: string; logo: string | null };
+  roles: { key: string; label: string; description?: string; custom: boolean }[];
+  settings: SavedSetup["settings"];
+  wards: { name: string; facility: string | null }[];
+  scheduling: { facility: string }[];
+  roleEntitlements: { role: string; type: string; days: number }[];
+};
+type ImportResult = {
+  wardsAdded: number;
+  wardsUpdated: number;
+  wardsUnchanged: number;
+  entitlementsSaved: number;
+  entitlementsUnchanged: number;
+  sites: {
+    facility: string;
+    saved: boolean;
+    unchanged?: boolean;
+    error?: string;
+    errors?: { path: string; message: string }[];
+  }[];
+};
+
+// POST /hospitals/:id/setup-merge: an existing hospital's settings with only the
+// file's changes since the previous import applied.
+type Conflict = { key: string; label: string; test: unknown; live: unknown };
+type MergedSetup = SavedSetup & {
+  changed: string[];
+  rolesAdded: string[];
+  previousImport: string | null;
+  conflicts: Conflict[];
+};
+// A conflict's value as shown for choosing between live and test.
+function showValue(value: unknown): string {
+  if (value === null || value === undefined) return "(removed)";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (Array.isArray(value) && value.every((v) => typeof v !== "object"))
+    return value.length ? value.join(", ") : "(none)";
+  const text = JSON.stringify(value);
+  return text.length > 160 ? `${text.slice(0, 157)}…` : text;
+}
+// Names for the setup settings listed as changed by a repeated import.
+const SETTING_LABELS: Record<string, string> = {
+  gps_settings: "Sites & GPS",
+  min_password_length: "Minimum password length",
+  password_expiry_days: "Password expiry",
+  idle_timeout_minutes: "Idle sign-out",
+  sick_emergency_max_days: "Sick/Emergency maximum",
+  shift_switch_min_notice_hours: "Shift-switch notice",
+  grace_leave_types: "Grace leave types",
+  leave_entitlement_defaults: "Leave entitlements",
+  rota_deadlines: "Rota deadlines",
+  rota_jobs_paused: "Automatic rota jobs",
+  shift_reminder_settings: "Reminders",
+  capabilities: "Permissions",
+  menu_permissions: "Menu access",
+  logo: "Logo",
 };
 
 const input = "h-9 w-full rounded-md border bg-background px-3 text-sm";
@@ -235,12 +300,12 @@ export function HospitalSetupWizard({
     queryFn: () => api.get<SavedSetup>(`/hospitals/${editHospitalId}/setup`),
   });
   const [loaded, setLoaded] = useState(false);
-  useEffect(() => {
-    if (!saved.data || loaded) return;
+  // Fill every step from a saved setup (edit mode) or an imported setup file.
+  function applySetup(data: SavedSetup) {
     const text = (v: number | undefined) => (v === undefined || v === null ? "" : String(v));
-    const s = saved.data.settings;
-    setName(saved.data.name);
-    setLogo(saved.data.logo);
+    const s = data.settings;
+    setName(data.name);
+    setLogo(data.logo);
     setRadius(text(s.gps_settings?.radius_m));
     const facilities = Object.entries(s.gps_settings?.facilities ?? {});
     if (facilities.length)
@@ -292,7 +357,11 @@ export function HospitalSetupWizard({
       ),
     );
     setPermissionsReviewed(!!s.capabilities?.length && !!s.menu_permissions);
-    setEnabledRoles(saved.data.roles.enabled);
+    setEnabledRoles(data.roles.enabled);
+  }
+  useEffect(() => {
+    if (!saved.data || loaded) return;
+    applySetup(saved.data);
     setLoaded(true);
   }, [saved.data, loaded]);
 
@@ -375,6 +444,169 @@ export function HospitalSetupWizard({
     setPermissionsReviewed(false);
   }
   const [copied, setCopied] = useState(editing);
+
+  // A setup file exported from another environment (Hospitals → Export setup).
+  // It fills every step; its wards, scheduling rules and role leave entitlements
+  // are written once the hospital is saved. Staff and rota data are never in it.
+  const [imported, setImported] = useState<SetupFile | null>(null);
+  // Items changed both here and on test since the previous import. Each needs
+  // a choice before saving; settings choices refill the wizard when applied.
+  const [conflicts, setConflicts] = useState<Conflict[]>([]);
+  const [resolutions, setResolutions] = useState<Record<string, "live" | "test">>({});
+  const [choicesApplied, setChoicesApplied] = useState(false);
+  const allChosen = conflicts.every((c) => resolutions[c.key]);
+  const choose = (next: Record<string, "live" | "test">) => {
+    setResolutions((prev) => ({ ...prev, ...next }));
+    setChoicesApplied(false);
+  };
+  async function applyChoices() {
+    if (!imported || !editHospitalId) return;
+    setBusy(true);
+    try {
+      const result = await api.post<MergedSetup>(`/hospitals/${editHospitalId}/setup-merge`, {
+        file: imported,
+        resolutions,
+      });
+      const known = new Set(catalogRoles.map((r) => r.key));
+      applySetup({
+        ...result,
+        roles: { enabled: result.roles.enabled.filter((key) => known.has(key)) },
+      });
+      setPermissionsReviewed(false);
+      setMergeSummary({
+        changed: result.changed,
+        rolesAdded: result.rolesAdded,
+        previousImport: result.previousImport,
+      });
+      setChoicesApplied(true);
+      toast.success("Choices applied. Check each step, then save.");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not apply the choices");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const [mergeSummary, setMergeSummary] = useState<Pick<
+    MergedSetup,
+    "changed" | "rolesAdded" | "previousImport"
+  > | null>(null);
+  async function importFile(file: File) {
+    let data: SetupFile;
+    try {
+      data = JSON.parse(await file.text());
+    } catch {
+      toast.error("This file is not a hospital setup file");
+      return;
+    }
+    if (data?.format !== SETUP_FORMAT || !data.settings || !data.hospital) {
+      toast.error("This file is not a hospital setup file");
+      return;
+    }
+    if (data.version !== 1) {
+      toast.error(`Setup file version ${data.version} is not supported`);
+      return;
+    }
+    // Roles this environment already has are enabled; the others are created.
+    const known = new Set(catalogRoles.map((r) => r.key));
+    let next: SavedSetup = {
+      name: data.hospital.name,
+      logo: data.hospital.logo ?? null,
+      roles: { enabled: data.roles.map((r) => r.key) },
+      settings: data.settings,
+    };
+    // An existing hospital keeps its settings; only the file's changes since
+    // the previous import are applied (worked out by the server).
+    if (editing) {
+      try {
+        // The settings merged with this hospital's, and a trial run of the
+        // wards, rules and entitlements: nothing is written yet.
+        const [result, trial] = await Promise.all([
+          api.post<MergedSetup>(`/hospitals/${editHospitalId}/setup-merge`, { file: data }),
+          api.post<{ conflicts: Conflict[] }>(`/hospitals/${editHospitalId}/setup-import`, {
+            file: data,
+            dryRun: true,
+          }),
+        ]);
+        next = result;
+        setMergeSummary({
+          changed: result.changed,
+          rolesAdded: result.rolesAdded,
+          previousImport: result.previousImport,
+        });
+        setConflicts([...result.conflicts, ...trial.conflicts]);
+        setResolutions({});
+        setChoicesApplied(false);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : "Could not read the setup file");
+        return;
+      }
+    }
+    applySetup({
+      ...next,
+      roles: { enabled: next.roles.enabled.filter((key) => known.has(key)) },
+    });
+    setNewRoles(
+      data.roles
+        .filter((r) => !known.has(r.key) && r.key !== "admin")
+        .map((r) => ({ key: r.key, label: r.label, description: r.description ?? "" })),
+    );
+    // Keep the file's permissions instead of copying the current hospital's,
+    // but have them confirmed on the Permissions step.
+    setCopied(true);
+    setPermissionsReviewed(false);
+    setImported(data);
+    setServerErrors([]);
+    toast.success(`Loaded the setup of ${data.hospital.name}. Check each step, then save.`);
+  }
+  async function importRest(hospitalId: string) {
+    if (!imported) return;
+    try {
+      // The whole file: it is kept as the comparison point for the next import.
+      const result = await api.post<ImportResult>(`/hospitals/${hospitalId}/setup-import`, {
+        file: imported,
+        resolutions,
+      });
+      const failed = result.sites.filter((site) => !site.saved);
+      const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+      const savedSites = result.sites.filter((site) => site.saved && !site.unchanged);
+      const sameSites = result.sites.filter((site) => site.unchanged);
+      const parts = [
+        result.wardsAdded ? `${plural(result.wardsAdded, "ward")} added` : null,
+        result.wardsUpdated ? `${plural(result.wardsUpdated, "ward")} updated` : null,
+        savedSites.length
+          ? `scheduling rules updated for ${savedSites.map((site) => site.facility).join(", ")}`
+          : null,
+        result.entitlementsSaved
+          ? `${plural(result.entitlementsSaved, "role leave entitlement")} updated`
+          : null,
+      ].filter(Boolean);
+      const unchanged = [
+        result.wardsUnchanged ? plural(result.wardsUnchanged, "ward") : null,
+        sameSites.length ? `rules for ${sameSites.map((site) => site.facility).join(", ")}` : null,
+        result.entitlementsUnchanged
+          ? plural(result.entitlementsUnchanged, "role entitlement")
+          : null,
+      ].filter(Boolean);
+      if (!parts.length) parts.push("no ward, rule or entitlement changes");
+      if (unchanged.length) parts.push(`unchanged: ${unchanged.join(", ")}`);
+      if (failed.length)
+        toast.warning(`Setup imported with problems: ${parts.join(", ")}`, {
+          description: failed
+            .map(
+              (site) =>
+                `${site.facility}: ${site.error}${site.errors?.length ? ` (${site.errors.map((e) => `${e.path}: ${e.message}`).join("; ")})` : ""}`,
+            )
+            .join("\n"),
+          duration: 30000,
+        });
+      else toast.success(`Setup imported: ${parts.join(", ")}`);
+    } catch (e) {
+      toast.error(
+        `The hospital was saved, but its wards and scheduling rules were not imported: ${e instanceof Error ? e.message : "unknown error"}. Use Edit setup → Import setup file to try again.`,
+        { duration: 30000 },
+      );
+    }
+  }
   // Copy once the roles are chosen, on first reaching the Permissions step.
   useEffect(() => {
     if (!copied && step === 7 && source.data) {
@@ -432,13 +664,11 @@ export function HospitalSetupWizard({
       for (const d of DEADLINES)
         if (!inRange(deadlines[d.key] ?? "", 1, 90)) errors.push(`${d.label}: 1–90 days`);
       const n = (k: string) => whole(deadlines[k] ?? "");
-      if (
-        !(
-          n("leave_closure_days") >= n("generate_days") &&
-          n("generate_days") >= n("edit_close_days") &&
-          n("edit_close_days") >= n("publish_deadline_days")
-        )
-      )
+      if (!(
+        n("leave_closure_days") >= n("generate_days") &&
+        n("generate_days") >= n("edit_close_days") &&
+        n("edit_close_days") >= n("publish_deadline_days")
+      ))
         errors.push("Keep the order: leave closure ≥ generate ≥ edit closes ≥ publish");
       for (const j of JOBS)
         if (jobs[j.key] === undefined) errors.push(`Choose on or off: ${j.label}`);
@@ -456,7 +686,10 @@ export function HospitalSetupWizard({
       errors.push("Review the permissions and menu access, then confirm");
     return errors;
   };
-  const current = stepErrors(step);
+  const conflictsOpen = conflicts.length > 0 && !(allChosen && choicesApplied);
+  const current = conflictsOpen
+    ? ["Choose live or test for each conflict at the top, then apply your choices"]
+    : stepErrors(step);
 
   function payload() {
     const own = (list: string[] | undefined) => [
@@ -515,10 +748,12 @@ export function HospitalSetupWizard({
       if (editing) {
         await api.put(`/hospitals/${editHospitalId}/setup`, payload());
         toast.success(`${name.trim()} saved`);
+        if (editHospitalId) await importRest(editHospitalId);
         onSaved?.();
       } else {
         const created = await api.post<Created>("/hospitals", payload());
         toast.success(`${created.name} created`);
+        await importRest(created.id);
         onCreated?.(created);
       }
     } catch (e) {
@@ -552,10 +787,139 @@ export function HospitalSetupWizard({
         <h2 className="font-semibold">
           {editing ? `Edit ${saved.data?.name ?? "hospital"} setup` : "Set up a new hospital"}
         </h2>
-        <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
-          Cancel
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <label
+            className={`inline-flex h-8 cursor-pointer items-center rounded-md border px-3 text-xs font-medium hover:bg-muted ${busy || !catalog.data ? "pointer-events-none opacity-50" : ""}`}
+          >
+            <Upload className="mr-1 h-3.5 w-3.5" /> Import setup file
+            <input
+              type="file"
+              accept="application/json,.json"
+              className="sr-only"
+              disabled={busy || !catalog.data}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void importFile(file);
+              }}
+            />
+          </label>
+          <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
+            Cancel
+          </Button>
+        </div>
       </div>
+      {imported && (
+        <div className="rounded-md border border-primary/30 bg-primary/5 p-3 text-xs space-y-1">
+          <p className="font-medium">
+            Loaded from the setup of {imported.hospital.name} (exported{" "}
+            {new Date(imported.exportedAt).toLocaleDateString("en-GB", {
+              day: "numeric",
+              month: "short",
+              year: "numeric",
+            })}
+            )
+          </p>
+          {conflicts.length > 0 && (
+            <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+              <p className="font-medium">
+                {conflicts.length} item{conflicts.length === 1 ? " was" : "s were"} changed both
+                here and on test since the previous import. Choose which value to keep for each.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    choose(Object.fromEntries(conflicts.map((c) => [c.key, "live" as const])))
+                  }
+                >
+                  Keep all live values
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() =>
+                    choose(Object.fromEntries(conflicts.map((c) => [c.key, "test" as const])))
+                  }
+                >
+                  Use all test values
+                </Button>
+              </div>
+              <ul className="max-h-80 space-y-2 overflow-auto">
+                {conflicts.map((c) => (
+                  <li key={c.key} className="rounded border bg-card p-2 text-foreground">
+                    <p className="mb-1 font-medium">{c.label}</p>
+                    <div className="grid gap-1 sm:grid-cols-2">
+                      {(["live", "test"] as const).map((side) => (
+                        <label
+                          key={side}
+                          className={`flex cursor-pointer items-start gap-2 rounded border p-2 ${resolutions[c.key] === side ? "border-primary bg-primary/10" : ""}`}
+                        >
+                          <input
+                            type="radio"
+                            name={`conflict-${c.key}`}
+                            className="mt-0.5"
+                            checked={resolutions[c.key] === side}
+                            onChange={() => choose({ [c.key]: side })}
+                          />
+                          <span>
+                            <span className="block text-muted-foreground">
+                              {side === "live" ? "Keep the value here" : "Use the test value"}
+                            </span>
+                            <span className="break-all font-medium">
+                              {showValue(side === "live" ? c.live : c.test)}
+                            </span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" disabled={busy || !allChosen} onClick={() => void applyChoices()}>
+                  Apply choices
+                </Button>
+                <span>
+                  {!allChosen
+                    ? `${conflicts.filter((c) => !resolutions[c.key]).length} left to choose`
+                    : choicesApplied
+                      ? "Applied. Check each step, then save."
+                      : "Apply your choices to continue."}
+                </span>
+              </div>
+            </div>
+          )}
+          {mergeSummary && (
+            <p>
+              {mergeSummary.previousImport
+                ? `Compared with the previous import (${new Date(mergeSummary.previousImport).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}), `
+                : "No previous import to compare with, so "}
+              {mergeSummary.changed.length
+                ? `these settings change: ${mergeSummary.changed.map((k) => SETTING_LABELS[k] ?? k).join(", ")}.`
+                : "no settings change."}
+              {mergeSummary.rolesAdded.length > 0 &&
+                ` Roles added: ${mergeSummary.rolesAdded.join(", ")}.`}{" "}
+              Everything else keeps its current value here.
+            </p>
+          )}
+          <p className="text-muted-foreground">
+            Every step is filled in. Check each one
+            {editing ? "" : " and enter the first administrator"}, confirm the permissions, then
+            save. After saving, the file's {imported.wards.length} ward
+            {imported.wards.length === 1 ? "" : "s"}, scheduling rules for{" "}
+            {imported.scheduling.length} site{imported.scheduling.length === 1 ? "" : "s"} and{" "}
+            {imported.roleEntitlements.length} role leave entitlement
+            {imported.roleEntitlements.length === 1 ? "" : "s"} are brought in. On a repeat import
+            only what changed in the file since the previous import is written; wards and leave
+            entitlements are never removed. Keep the site names unchanged so wards and rules land on
+            the right site. Staff and rotas are not copied.
+          </p>
+        </div>
+      )}
       <ol className="flex flex-wrap gap-1 text-xs">
         {STEPS.map((label, i) => (
           <li
@@ -1112,7 +1476,9 @@ export function HospitalSetupWizard({
           </Button>
         ) : (
           <Button
-            disabled={busy || STEPS.slice(0, -1).some((_, i) => stepErrors(i).length > 0)}
+            disabled={
+              busy || conflictsOpen || STEPS.slice(0, -1).some((_, i) => stepErrors(i).length > 0)
+            }
             onClick={() => void create()}
           >
             {editing ? "Save changes" : "Create hospital"}
