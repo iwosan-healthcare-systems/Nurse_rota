@@ -24,6 +24,11 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ROLE_KEY = /^[a-z][a-z0-9_]{1,49}$/;
 const LOGO = /^data:image\/(png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/]+=*$/;
 
+const { shiftEndSettingsErrors } = require("./shift-end-settings");
+
+// Settings of the optional gender-mix rota features (portal setting gender_balance).
+const GENDER_BALANCE_KEYS = ["enabled", "colour_coding", "distribution", "no_male_warning"];
+
 function validateHospitalSetup(body, { roleKeys, requireAdmin = true }) {
   const errors = [];
   const add = (path, message) => errors.push({ path, message });
@@ -125,13 +130,11 @@ function validateHospitalSetup(body, { roleKeys, requireAdmin = true }) {
   const rota = obj(body.rota) ? body.rota : {};
   const deadlines = obj(rota.deadlines) ? rota.deadlines : {};
   for (const key of DEADLINE_KEYS) int(deadlines[key], `rota.deadlines.${key}`, 1, 90);
-  if (
-    !(
-      deadlines.leave_closure_days >= deadlines.generate_days &&
-      deadlines.generate_days >= deadlines.edit_close_days &&
-      deadlines.edit_close_days >= deadlines.publish_deadline_days
-    )
-  )
+  if (!(
+    deadlines.leave_closure_days >= deadlines.generate_days &&
+    deadlines.generate_days >= deadlines.edit_close_days &&
+    deadlines.edit_close_days >= deadlines.publish_deadline_days
+  ))
     add(
       "rota.deadlines",
       "Keep the order: leave closure ≥ auto-generate ≥ edit closes ≥ auto-publish",
@@ -139,6 +142,27 @@ function validateHospitalSetup(body, { roleKeys, requireAdmin = true }) {
   const jobs = obj(rota.jobs_paused) ? rota.jobs_paused : {};
   for (const key of ROTA_JOBS)
     if (typeof jobs[key] !== "boolean") add(`rota.jobs_paused.${key}`, "Choose on or off");
+
+  // Optional gender-mix rota features; older setups and files leave it out.
+  let genderBalance = null;
+  if (rota.gender_balance !== undefined) {
+    const g = obj(rota.gender_balance) ? rota.gender_balance : {};
+    for (const key of GENDER_BALANCE_KEYS)
+      if (typeof g[key] !== "boolean") add(`rota.gender_balance.${key}`, "Choose on or off");
+    genderBalance = Object.fromEntries(GENDER_BALANCE_KEYS.map((k) => [k, g[k]]));
+  }
+
+  // Optional: how shifts end (automatic or manual clock-out); older setups leave it out.
+  let shiftEnd = null;
+  if (body.shift_end !== undefined) {
+    for (const e of shiftEndSettingsErrors(body.shift_end)) add(e.path, e.message);
+    const v = obj(body.shift_end) ? body.shift_end : {};
+    shiftEnd = {
+      mode: v.mode,
+      late_grace_minutes: v.late_grace_minutes,
+      close_forgotten_after_hours: v.close_forgotten_after_hours,
+    };
+  }
 
   const reminders = obj(body.reminders) ? body.reminders : {};
   int(reminders.missed_shift_hours, "reminders.missed_shift_hours", 1, 24);
@@ -198,8 +222,10 @@ function validateHospitalSetup(body, { roleKeys, requireAdmin = true }) {
       ],
       ["capabilities", capabilityValue],
       ["menu_permissions", menuValue],
+      ...(genderBalance ? [["gender_balance", genderBalance]] : []),
+      ...(shiftEnd ? [["shift_end_settings", shiftEnd]] : []),
     ],
   };
 }
 
-module.exports = { validateHospitalSetup, LEAVE_TYPES, ENTITLEMENT_TYPES };
+module.exports = { validateHospitalSetup, LEAVE_TYPES, ENTITLEMENT_TYPES, GENDER_BALANCE_KEYS };

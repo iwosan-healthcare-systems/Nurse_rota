@@ -12,6 +12,7 @@ const { closeConfiguredAttendanceForLeave } = require("../lib/configured-leave-a
 const pool = require("../db");
 const { requireRole } = require("../middleware/auth");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { activeApprovers } = require("../lib/approver-recipients");
 const {
   wouldExceedEntitlement,
   countChargeableLeaveDays,
@@ -430,10 +431,12 @@ router.post(
     // matron(s) at the nurse's own facility for everything else. Fire after
     // responding — this is a side effect, never worth delaying the response for.
     (async () => {
-      let approverRole = "chief_matron";
+      // Shift switches and a chief matron's own leave go to whoever holds the
+      // matching approval permission (the CNO by default).
+      let approvalCap = null;
       let facilityFilter = null;
       if (type === "Swap") {
-        approverRole = "cno";
+        approvalCap = "approve_shift_switch";
       } else if (nurse_id) {
         const { rows: roleRows } = await pool.query(
           `SELECT
@@ -445,20 +448,25 @@ router.post(
              (SELECT facility FROM nurses WHERE id = $1) AS facility`,
           [nurse_id],
         );
-        if (roleRows[0]?.is_chief_matron) approverRole = "cno";
+        if (roleRows[0]?.is_chief_matron) approvalCap = "approve_matron_leave";
         else facilityFilter = roleRows[0]?.facility ?? null;
       }
 
-      const params = facilityFilter ? [approverRole, facilityFilter] : [approverRole];
-      const facilityClause = facilityFilter
-        ? "AND EXISTS (SELECT 1 FROM nurses n2 WHERE LOWER(n2.name) = LOWER(p.full_name) AND n2.facility = $2)"
-        : "";
-      const { rows: approvers } = await pool.query(
-        `SELECT DISTINCT p.id, p.email FROM profiles p
-           JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1
-          WHERE p.is_active = true ${facilityClause}`,
-        params,
-      );
+      let approvers;
+      if (approvalCap) {
+        approvers = await activeApprovers(pool, approvalCap, ["admin", "cno"]);
+      } else {
+        const params = facilityFilter ? ["chief_matron", facilityFilter] : ["chief_matron"];
+        const facilityClause = facilityFilter
+          ? "AND EXISTS (SELECT 1 FROM nurses n2 WHERE LOWER(n2.name) = LOWER(p.full_name) AND n2.facility = $2)"
+          : "";
+        ({ rows: approvers } = await pool.query(
+          `SELECT DISTINCT p.id, p.email FROM profiles p
+             JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1
+            WHERE p.is_active = true ${facilityClause}`,
+          params,
+        ));
+      }
 
       // HR is copied on every leave/switch request — not the approver, but
       // kept in the loop for visibility, per explicit request.

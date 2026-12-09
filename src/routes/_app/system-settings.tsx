@@ -23,6 +23,7 @@ import { LeaveCapsSettings } from "@/components/settings/LeaveCapsSettings";
 import { PermissionsSettings } from "@/components/settings/PermissionsSettings";
 import { MenuAccessSettings } from "@/components/settings/MenuAccessSettings";
 import { SystemRolesSettings } from "@/components/settings/SystemRolesSettings";
+import { ShiftEndSettingsCard } from "@/components/settings/ShiftEndSettings";
 import { HospitalLogoField } from "@/components/hospitals/HospitalLogoField";
 import { useMyHospitals } from "@/lib/hospital-branding";
 import { useQueryClient } from "@tanstack/react-query";
@@ -45,7 +46,7 @@ const ROTA_JOB_DESCRIPTIONS: Record<keyof RotaJobsPaused, string> = {
   auto_submit:
     "Force-submits any unit still sitting in draft 17 days before its period starts, and closes out any still-pending edit-access requests for it.",
   auto_publish:
-    "Publishes any CNO-approved unit 14 days before its period starts, and alerts CNO/admin if a unit is still unapproved at that point.",
+    "Publishes any approved unit 14 days before its period starts, and alerts the rota approvers and admins if a unit is still unapproved at that point.",
 };
 
 const ALL_LEAVE_TYPES = [
@@ -121,8 +122,7 @@ const ROTA_DEADLINE_FIELDS: {
   {
     key: "publish_deadline_days",
     label: "Auto-publish",
-    description:
-      "A CNO-approved rota is auto-published this many days before the next period starts.",
+    description: "An approved rota is auto-published this many days before the next period starts.",
   },
 ];
 
@@ -138,6 +138,7 @@ const SYSTEM_SETTINGS_TABS = [
   "rota-deadlines",
   "leave-session",
   "shift-reminders",
+  "shift-end",
   "backups",
 ] as const;
 type SystemSettingsTab = (typeof SYSTEM_SETTINGS_TABS)[number];
@@ -375,13 +376,11 @@ function SystemSettingsPage() {
     if (!Number.isInteger(d.revert_grace_days) || d.revert_grace_days < 1) {
       return "Revert grace period must be a whole number, at least 1.";
     }
-    if (
-      !(
-        d.leave_closure_days >= d.generate_days &&
-        d.generate_days >= d.edit_close_days &&
-        d.edit_close_days >= d.publish_deadline_days
-      )
-    ) {
+    if (!(
+      d.leave_closure_days >= d.generate_days &&
+      d.generate_days >= d.edit_close_days &&
+      d.edit_close_days >= d.publish_deadline_days
+    )) {
       return "Values must stay in descending order: Leave closure ≥ Auto-generate ≥ Edit closes ≥ Auto-publish.";
     }
     return null;
@@ -686,6 +685,7 @@ function SystemSettingsPage() {
           <TabsTrigger value="rota-deadlines">Rota Deadlines</TabsTrigger>
           <TabsTrigger value="leave-session">Leave &amp; Session Rules</TabsTrigger>
           <TabsTrigger value="shift-reminders">Shift Reminders</TabsTrigger>
+          <TabsTrigger value="shift-end">Shift End</TabsTrigger>
           {isSuperAdmin && <TabsTrigger value="backups">Backups</TabsTrigger>}
         </TabsList>
 
@@ -966,6 +966,10 @@ function SystemSettingsPage() {
           </section>
         </TabsContent>
 
+        <TabsContent value="shift-end">
+          <ShiftEndSettingsCard />
+        </TabsContent>
+
         <TabsContent value="leave-caps">
           <div className="mt-4">
             <LeaveCapsSettings />
@@ -1110,9 +1114,10 @@ function SystemSettingsPage() {
                 <div className="flex-1">
                   <p className="text-sm font-medium">Revert grace period</p>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    When a CNO sends a rota back to draft, auto-submit leaves it alone for this many
-                    days to allow a fix and manual resubmit — then resumes and force-submits it
-                    as-is regardless. Counted from the revert itself, not from period start.
+                    When an approver sends a rota back to draft, auto-submit leaves it alone for
+                    this many days to allow a fix and manual resubmit — then resumes and
+                    force-submits it as-is regardless. Counted from the revert itself, not from
+                    period start.
                   </p>
                 </div>
                 {rotaDeadlinesEditing ? (

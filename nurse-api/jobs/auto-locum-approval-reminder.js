@@ -1,4 +1,4 @@
-// Reminds the CNO of a still-pending locum request once its expiry deadline
+// Reminds whoever approves locum requests (the CNO by default) of a still-pending locum request once its expiry deadline
 // (see auto-expire-locum-requests.js) is within 24 hours. Most locum requests
 // are filed close to the shift itself, so this window often won't have 24
 // hours to catch — it still fires whenever there's enough lead time.
@@ -6,19 +6,10 @@ const cron = require("node-cron");
 const pool = require("../db");
 const { forEachHospital } = require("../lib/tenant-context");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { activeApprovers } = require("../lib/approver-recipients");
 
 // Distinct from every other job's lock key — see jobs/auto-end-shifts.js for why.
 const AUTO_LOCUM_APPROVAL_REMINDER_LOCK_KEY = 729321;
-
-async function activeProfilesWithRole(role) {
-  const { rows } = await pool.query(
-    `SELECT DISTINCT p.id, p.email FROM profiles p
-       JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1
-      WHERE p.is_active = true`,
-    [role],
-  );
-  return rows;
-}
 
 // Same cutoff hours as auto-expire-locum-requests.js: night shifts need
 // coverage arranged earlier in the day (4pm cutoff) than morning shifts (7am
@@ -58,7 +49,7 @@ async function runSendLocumApprovalReminders() {
 
     let sentCount = 0;
     if (pending.length) {
-      const cnoProfiles = await activeProfilesWithRole("cno");
+      const cnoProfiles = await activeApprovers(pool, "approve_locum", ["admin", "cno"]);
       for (const r of pending) {
         const deadline = locumDeadlineInstant(r.shift_date, r.shift, r.shift_starts_at);
         const msUntilDeadline = deadline.getTime() - Date.now();

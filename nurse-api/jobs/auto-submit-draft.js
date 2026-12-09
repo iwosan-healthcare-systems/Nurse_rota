@@ -13,6 +13,7 @@ const {
   resolveUnitNurseIds,
 } = require("../lib/force-submit-rota");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { withApproverRoles } = require("../lib/approver-recipients");
 const { isRotaJobPaused } = require("../lib/rota-job-pause");
 
 function fmtPeriodDate(d) {
@@ -28,7 +29,7 @@ function fmtPeriodDate(d) {
 const EMAIL_COPY = {
   rota_autosubmitted: (facility, unitLabel, periodStart) => ({
     subject: `Rota auto-submitted for review — ${unitLabel}`,
-    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) reached the T-17 deadline still in draft and was automatically submitted for CNO review.</p>`,
+    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) reached the T-17 deadline still in draft and was automatically submitted for review.</p>`,
     ctaPath: "/approvals",
   }),
   rota_autosubmit_blocked: (facility, unitLabel, periodStart) => ({
@@ -205,7 +206,7 @@ async function notifyUnit(facility, prefix, unitLabel, periodStart, roles) {
     `SELECT DISTINCT p.id, p.email FROM profiles p
        JOIN user_roles ur ON ur.user_id = p.id
       WHERE ur.role = ANY($1) AND p.is_active = true`,
-    [roles],
+    [await withApproverRoles(pool, roles, "approve_rota")],
   );
   const copy = EMAIL_COPY[prefix]?.(facility, unitLabel, periodStart);
   for (const { id, email } of rows) {

@@ -58,8 +58,7 @@ function refreshWardQueries(qc: ReturnType<typeof useQueryClient>) {
 }
 
 function WardsPage() {
-  const { canManageWards, canViewSchedulingConfiguration, nurseFacility, isAdmin, activeRole } =
-    useAuth();
+  const { canManageWards, nurseFacility, isAdmin, activeRole } = useAuth();
   const qc = useQueryClient();
   const [showAdd, setShowAdd] = useState(false);
   const [editingWard, setEditingWard] = useState<Ward | null>(null);
@@ -135,7 +134,11 @@ function WardsPage() {
     <div>
       <PageHeader
         title="Wards"
-        subtitle="The wards at each site. Minimum staffing for each ward is set on the Scheduling page (Ward requirements), which the rota engine uses."
+        subtitle={
+          isAdmin
+            ? "The wards at each site. Minimum staffing for each ward is set on the Scheduling page (Ward requirements), which the rota engine uses."
+            : "The wards at each site and their minimum staff on duty."
+        }
         actions={
           canManageWards &&
           selectedFacility && (
@@ -217,7 +220,7 @@ function WardsPage() {
               ward={w}
               showFacility={!selectedFacility}
               canManage={canManageWards}
-              canViewScheduling={canViewSchedulingConfiguration}
+              showSchedulingLink={isAdmin}
               onEdit={() => setEditingWard(w)}
               onDelete={() => del(w)}
             />
@@ -245,14 +248,14 @@ function WardCard({
   ward: w,
   showFacility,
   canManage,
-  canViewScheduling,
+  showSchedulingLink,
   onEdit,
   onDelete,
 }: {
   ward: Ward;
   showFacility: boolean;
   canManage: boolean;
-  canViewScheduling: boolean;
+  showSchedulingLink: boolean;
   onEdit: () => void;
   onDelete: () => void;
 }) {
@@ -322,16 +325,15 @@ function WardCard({
             A range means the minimum differs by day of the week.
           </p>
         )}
-        <p className="text-[11px] text-muted-foreground">
-          Set on{" "}
-          {canViewScheduling ? (
+        {/* Admins only: where the requirements are changed. Others just see them. */}
+        {showSchedulingLink && (
+          <p className="text-[11px] text-muted-foreground">
+            Set on{" "}
             <Link to="/scheduling" className="font-medium text-primary hover:underline">
               Scheduling → Ward requirements
             </Link>
-          ) : (
-            "the Scheduling page"
-          )}
-        </p>
+          </p>
+        )}
       </div>
     </div>
   );

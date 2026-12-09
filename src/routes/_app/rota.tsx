@@ -62,6 +62,14 @@ import {
   locationSwitchKind,
   splitByCategory,
 } from "@/lib/rota-teams";
+import {
+  GENDER_LABELS,
+  GENDER_STYLE,
+  genderOf,
+  noMaleDays,
+  shiftMix,
+  useGenderBalance,
+} from "@/lib/gender-balance";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
@@ -308,8 +316,20 @@ function RotaPage() {
     nurseFacility,
     nurseId,
     activeRole,
+    canViewGenderMixWarning,
+    approverName,
   } = useAuth();
+  // Who approves rotas and grants edit access at this hospital (e.g. "CNO").
+  const rotaApprover = approverName("approve_rota");
+  const editAccessApprover = approverName("grant_rota_edit_access");
+  const approvedBadge = rotaApprover === "CNO" ? "CNO ✓" : "Approved ✓";
   const { myOnly } = Route.useSearch();
+  // Optional per hospital (Scheduling → Gender mix); all off unless turned on.
+  const genderMix = useGenderBalance();
+  const { colourCoding, distribution: showGenderSplit } = genderMix;
+  // The warning (banner and highlighted cells) is a role permission, set in Permissions.
+  const noMaleWarning = genderMix.noMaleWarning && canViewGenderMixWarning;
+  const [showNoMaleList, setShowNoMaleList] = useState(false);
   const isNurseTier = activeRole !== null && NURSE_TIER_ROLES.some((r) => r === activeRole);
   // Rota periods are calendar months (a hospital moving off 28-day periods has
   // one short transition period). Past periods are read-only.
@@ -577,7 +597,7 @@ function RotaPage() {
         period_end: ymd(endDate),
         reason: editRequestReason.trim(),
       });
-      toast.success("Edit access requested — CNO will review it shortly");
+      toast.success(`Edit access requested — ${editAccessApprover} will review it shortly`);
       setShowEditRequestModal(false);
       setEditRequestReason("");
       qc.invalidateQueries({ queryKey: ["my-rota-edit-request"] });
@@ -1720,7 +1740,7 @@ function RotaPage() {
         actor_name: user?.email ?? null,
       })
       .catch(() => {});
-    toast.success("Submitted for CNO review");
+    toast.success(`Submitted for ${rotaApprover} review`);
     qc.invalidateQueries({ queryKey: ["assignments"] });
     qc.invalidateQueries({ queryKey: ["approvals"] });
   }
@@ -2353,7 +2373,7 @@ function RotaPage() {
           actor_name: user?.email ?? null,
         })
         .catch(() => {});
-      toast.success(`${labels[key]} schedule submitted for CNO review`);
+      toast.success(`${labels[key]} schedule submitted for ${rotaApprover} review`);
       qc.invalidateQueries({ queryKey: ["assignments"] });
       qc.invalidateQueries({ queryKey: ["approvals"] });
     } catch {
@@ -2376,7 +2396,9 @@ function RotaPage() {
     // nurse-api/routes/shift-assignments.js. Open the request panel directly
     // instead of just telling them to go find it — one less thing to hunt for.
     if (activeRole === "head_nurse" && !isAdmin && !hasActiveEditGrant) {
-      toast.error("You'll need edit access from the CNO for this ward/period first.");
+      toast.error(
+        `You'll need edit access from the ${editAccessApprover} for this ward/period first.`,
+      );
       setShowEditRequestModal(true);
       return;
     }
@@ -2495,7 +2517,7 @@ function RotaPage() {
   // change, not on every render (opening the shift picker, typing elsewhere,
   // background refreshes). A full month for a large facility is thousands of
   // cells, which made scrolling and changing period slow on phones.
-  const gridRows = useMemo(() => {
+  const { rows: gridRows, noMaleShifts } = useMemo(() => {
     // When showing "all wards" for a specific facility, sort ward nurses first
     // and facility-wide nurses last. The alphabetical API order scatters
     // facility-wide roles throughout the list, causing multiple dividers.
@@ -2516,7 +2538,15 @@ function RotaPage() {
       const rows = [];
       rows.push(
         <tr key={n.id} className="border-t hover:bg-muted/30">
-          <td className="px-2 sm:px-3 py-2 sticky left-0 bg-card z-10 max-w-36 sm:max-w-none">
+          <td
+            className={cn(
+              "px-2 sm:px-3 py-2 sticky left-0 bg-card z-10 max-w-36 sm:max-w-none",
+              colourCoding && genderOf(n.gender) && GENDER_STYLE[genderOf(n.gender)!].bar,
+            )}
+            title={
+              colourCoding && genderOf(n.gender) ? GENDER_LABELS[genderOf(n.gender)!] : undefined
+            }
+          >
             <div className="font-medium text-xs sm:text-sm leading-tight">{n.name}</div>
             <div className="text-[11px] text-muted-foreground">{n.role}</div>
             {/* Phones: ward and scheduled hours sit under the name. */}
@@ -2750,7 +2780,12 @@ function RotaPage() {
       const visit = visitorsById.get(n.id)!;
       return [
         <tr key={`visiting-${n.id}`} className="border-t bg-violet-50/50 dark:bg-violet-950/20">
-          <td className="px-2 sm:px-3 py-2 sticky left-0 bg-violet-50 dark:bg-violet-950 z-10 max-w-36 sm:max-w-none">
+          <td
+            className={cn(
+              "px-2 sm:px-3 py-2 sticky left-0 bg-violet-50 dark:bg-violet-950 z-10 max-w-36 sm:max-w-none",
+              colourCoding && genderOf(n.gender) && GENDER_STYLE[genderOf(n.gender)!].bar,
+            )}
+          >
             <div className="font-medium">{n.name}</div>
             <div className="text-[11px] text-muted-foreground">{n.role}</div>
             <div className="mt-0.5 inline-flex items-center rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:bg-violet-900 dark:text-violet-200">
@@ -2866,16 +2901,95 @@ function RotaPage() {
     const orderedTeams = [...teams].sort(
       ([a], [b]) => lastTeams.indexOf(a) - lastTeams.indexOf(b) || a.localeCompare(b),
     );
-    return orderedTeams.flatMap(([team, members]) => {
+    // Shifts with nurses on duty but no male nurse (gender mix warning).
+    const noMaleShifts: { team: string; code: string; date: string }[] = [];
+    const rows = orderedTeams.flatMap(([team, members]) => {
       const groups = splitByCategory(members);
       // Duties switched to another location count there, not here.
-      const totals = dutyTotals(members, dates, (id, date) => {
+      const cellOf = (id: string, date: string) => {
         const visit = visitorsById.get(id);
         if (visit) return visit.cells.get(date);
         const cell = cellMap.get(`${id}|${date}`);
         return cell?.work_facility && effectiveFacility && cell.work_facility !== effectiveFacility
           ? undefined
           : cell;
+      };
+      const totals = dutyTotals(members, dates, cellOf);
+      // Wards only: facility-wide staff (matrons, coverage nurses…) aren't a shift team.
+      const teamName = team || selectedWard || lockedWard || "";
+      const warnTeam =
+        noMaleWarning && !!teamName && !selectedFacilityWide && !lastTeams.includes(teamName);
+      const genderRows = groups.flatMap((group) => {
+        const warnHere = warnTeam && group.category === "nurse";
+        if (!showGenderSplit && !warnHere) return [];
+        return shiftMix(members, group.category, dates, cellOf).map((mix) => {
+          const gaps = new Set(warnHere ? noMaleDays(mix) : []);
+          for (const i of gaps)
+            noMaleShifts.push({ team: teamName, code: mix.code, date: dates[i] });
+          if (!showGenderSplit && gaps.size === 0) return null;
+          return (
+            <tr
+              key={`${team}|${group.category}|mix|${mix.code}`}
+              className="border-t bg-muted/10 text-[11px]"
+            >
+              {[
+                { span: 1, cls: "sm:hidden" },
+                { span: 3, cls: "hidden sm:table-cell" },
+              ].map(({ span, cls }) => (
+                <td
+                  key={span}
+                  colSpan={span}
+                  className={cn(
+                    "px-2 sm:px-3 py-1 sticky left-0 bg-muted/10 z-10 text-muted-foreground",
+                    cls,
+                  )}
+                >
+                  {CATEGORY_LABELS[group.category]} · {mix.code} ·{" "}
+                  {showGenderSplit ? "male : female" : "no male nurse"}
+                </td>
+              ))}
+              {dates.map((date, i) => {
+                const male = mix.male[i];
+                const female = mix.female[i];
+                const unknown = mix.unknown[i];
+                const onDuty = male + female + unknown;
+                const gap = gaps.has(i);
+                return (
+                  <td
+                    key={date}
+                    className={cn(
+                      "text-center tabular-nums whitespace-nowrap",
+                      gap
+                        ? "bg-amber-100 font-semibold text-amber-900 dark:bg-amber-950/50 dark:text-amber-200"
+                        : onDuty === 0
+                          ? "text-muted-foreground/40"
+                          : "text-muted-foreground",
+                    )}
+                    title={
+                      onDuty
+                        ? [
+                            `${mix.code}: ${male} male, ${female} female`,
+                            unknown ? `${unknown} not recorded` : "",
+                            gap ? "No male nurse on this shift" : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : undefined
+                    }
+                  >
+                    {showGenderSplit
+                      ? onDuty
+                        ? `${male}:${female}${unknown ? "+" : ""}`
+                        : "·"
+                      : gap
+                        ? "!"
+                        : ""}
+                  </td>
+                );
+              })}
+            </tr>
+          );
+        });
       });
       return [
         ...groups.flatMap((group) => [
@@ -2923,9 +3037,14 @@ function RotaPage() {
             </tr>
           )),
         ),
+        ...genderRows.filter((row): row is ReactElement => row !== null),
       ];
     });
+    return { rows, noMaleShifts };
   }, [
+    colourCoding,
+    showGenderSplit,
+    noMaleWarning,
     effectiveFacility,
     selectedWard,
     selectedFacilityWide,
@@ -3040,7 +3159,9 @@ function RotaPage() {
                   Edit access granted — you can make changes until this is submitted.
                 </p>
               ) : myEditRequest?.status === "Pending" ? (
-                <p className="font-medium">Edit access requested — waiting on CNO.</p>
+                <p className="font-medium">
+                  Edit access requested — waiting on {editAccessApprover}.
+                </p>
               ) : (
                 <>
                   <p className="font-medium">
@@ -3049,7 +3170,7 @@ function RotaPage() {
                       : "A new staff member's generated schedule here is locked for editing."}
                   </p>
                   <p className="mt-0.5 opacity-80">
-                    Request edit access from CNO before making changes
+                    Request edit access from {editAccessApprover} before making changes
                     {myEditRequest?.status === "Declined"
                       ? " — your last request was declined."
                       : "."}
@@ -3298,7 +3419,7 @@ function RotaPage() {
                 none: "No draft",
                 draft: "Draft",
                 submitted: "Submitted",
-                cno_approved: "CNO ✓",
+                cno_approved: approvedBadge,
                 published: "Published",
               };
               return (
@@ -3344,8 +3465,10 @@ function RotaPage() {
                       <Clock className="h-3.5 w-3.5" />
                     )}
                     {windowLockStatus === "published" && "Published — read only"}
-                    {windowLockStatus === "cno_approved" && "CNO Approved — awaiting publication"}
-                    {windowLockStatus === "submitted" && "Submitted — awaiting CNO approval"}
+                    {windowLockStatus === "cno_approved" &&
+                      `Approved by ${rotaApprover} — awaiting publication`}
+                    {windowLockStatus === "submitted" &&
+                      `Submitted — awaiting ${rotaApprover} approval`}
                   </span>
                   {/* New/reactivated staff in a locked ward — generate their draft first */}
                   {canScheduleNewStaff && unscheduledWardNurses.length > 0 && (
@@ -3505,7 +3628,7 @@ function RotaPage() {
                 none: "No draft",
                 draft: "Draft",
                 submitted: "Submitted",
-                cno_approved: "CNO ✓",
+                cno_approved: approvedBadge,
                 published: "Published",
               };
               return (
@@ -3685,6 +3808,65 @@ function RotaPage() {
         </div>
       )}
 
+      {/* Gender mix: shifts with no male nurse, for the nurse manager to review. */}
+      {noMaleWarning && noMaleShifts.length > 0 && (
+        <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm dark:border-amber-800 dark:bg-amber-950/30">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold text-amber-900 dark:text-amber-200">
+                {noMaleShifts.length} shift{noMaleShifts.length === 1 ? " has" : "s have"} no male
+                nurse
+              </p>
+              <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
+                Highlighted in the male : female rows below. Review and adjust the allocation where
+                possible.
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowNoMaleList((v) => !v)}
+                className="mt-1.5 text-xs font-medium text-amber-900 underline underline-offset-2 dark:text-amber-200"
+              >
+                {showNoMaleList ? "Hide the list" : "Show the list"}
+              </button>
+              {showNoMaleList && (
+                <ul className="mt-2 max-h-56 space-y-0.5 overflow-y-auto text-xs text-amber-900 dark:text-amber-200">
+                  {[...noMaleShifts]
+                    .sort(
+                      (x, y) =>
+                        x.date.localeCompare(y.date) ||
+                        x.team.localeCompare(y.team) ||
+                        x.code.localeCompare(y.code),
+                    )
+                    .map((g) => (
+                      <li key={`${g.date}|${g.team}|${g.code}`}>
+                        {new Date(`${g.date}T00:00:00`).toLocaleDateString("en-GB", {
+                          weekday: "short",
+                          day: "numeric",
+                          month: "short",
+                        })}{" "}
+                        · {g.team} · {g.code}
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {colourCoding && (
+        <div className="mb-2 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+          {(["male", "female"] as const).map((g) => (
+            <span key={g} className="inline-flex items-center gap-1.5">
+              <span className={cn("h-3 w-1 rounded-sm", GENDER_STYLE[g].dot)} />
+              {GENDER_LABELS[g]}
+            </span>
+          ))}
+          <span>· No bar: gender not recorded</span>
+        </div>
+      )}
+
       <Legend
         custom={[
           ...new Map(
@@ -3845,7 +4027,7 @@ function RotaPage() {
                   )}
                   {windowLockStatus === "published" && "Published schedule — read only"}
                   {windowLockStatus === "cno_approved" &&
-                    "Approved (CNO) — use Approvals to publish or revert"}
+                    `Approved (${rotaApprover}) — use Approvals to publish or revert`}
                   {windowLockStatus === "submitted" &&
                     "Submitted for approval — use Approvals to return to draft if edits are needed"}
                 </span>

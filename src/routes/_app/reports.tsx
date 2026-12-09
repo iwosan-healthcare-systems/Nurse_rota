@@ -63,6 +63,7 @@ import { FacilityChips } from "@/components/FacilityChips";
 import { CategoryChartCard, type CategoryDatum } from "@/components/CategoryChartCard";
 import { colorForLeaveType, colorForKey, CHART_SERIES_VARS } from "@/lib/chart-colors";
 import { DateRangeFilter, type DateRangeFilterValue } from "@/components/DateRangeFilter";
+import { ClockOutReport } from "@/components/reports/ClockOutReport";
 
 type ReportsTab =
   | "overview"
@@ -72,6 +73,7 @@ type ReportsTab =
   | "periods"
   | "leave"
   | "missed"
+  | "clock-outs"
   | "staff-dir"
   | "schedules";
 
@@ -83,6 +85,7 @@ const REPORTS_TABS: readonly ReportsTab[] = [
   "periods",
   "leave",
   "missed",
+  "clock-outs",
   "staff-dir",
   "schedules",
 ];
@@ -464,7 +467,10 @@ function ReportsPage() {
 function ReportsContent() {
   const FACILITIES = useHospitalFacilities();
   const qc = useQueryClient();
-  const { canPrintStaff, canPrintSchedule, nurseFacility, isAdmin, activeRole } = useAuth();
+  const { canPrintStaff, canPrintSchedule, nurseFacility, isAdmin, activeRole, approverName } =
+    useAuth();
+  // Who approves locum requests at this hospital (e.g. "CNO").
+  const locumApprover = approverName("approve_locum");
 
   // Admin, CNO and HR/Admin see all facilities; other roles are locked to their own.
   const canFilterReportFacility = isAdmin || activeRole === "cno" || activeRole === "hr_admin";
@@ -1234,9 +1240,9 @@ function ReportsContent() {
     if (filteredLocumRequestsAll.length === 0) return toast.error("No locum requests to export");
     try {
       const statusLabel: Record<LocumRequestStatus, string> = {
-        pending: "Awaiting CNO Review",
+        pending: `Awaiting ${locumApprover} Review`,
         approved: "Approved — Send Invites",
-        declined: "Declined by CNO",
+        declined: `Declined by ${locumApprover}`,
         invites_sent: "Invites Sent",
         filled: "Shift Filled",
         expired: "Time Elapsed",
@@ -1844,6 +1850,9 @@ ${sections}
         <button type="button" className={tabCls("missed")} onClick={() => setTab("missed")}>
           Missed Shifts
         </button>
+        <button type="button" className={tabCls("clock-outs")} onClick={() => setTab("clock-outs")}>
+          Clock-outs &amp; Overtime
+        </button>
         {canPrintStaff && (
           <button type="button" className={tabCls("staff-dir")} onClick={() => setTab("staff-dir")}>
             Staff Directory
@@ -2338,9 +2347,9 @@ ${sections}
       {tab === "locum-requests" &&
         (() => {
           const LOCUM_REQ_STATUS_LABEL: Record<LocumRequestStatus, string> = {
-            pending: "Awaiting CNO Review",
+            pending: `Awaiting ${locumApprover} Review`,
             approved: "Approved — Send Invites",
-            declined: "Declined by CNO",
+            declined: `Declined by ${locumApprover}`,
             invites_sent: "Invites Sent",
             filled: "Shift Filled",
             expired: "Time Elapsed",
@@ -2369,7 +2378,11 @@ ${sections}
                   label="Total Requests"
                   value={filteredLocumRequestsAll.length}
                 />
-                <Stat icon={Clock} label="Awaiting CNO Review" value={pendingCount} />
+                <Stat
+                  icon={Clock}
+                  label={`Awaiting ${locumApprover} Review`}
+                  value={pendingCount}
+                />
                 <Stat icon={CheckCircle2} label="Filled" value={filledCount} />
                 <Stat icon={XCircle} label="Time Elapsed" value={expiredCount} />
               </div>
@@ -2391,9 +2404,9 @@ ${sections}
                   className="h-9 rounded-md border border-input bg-card px-3 text-sm"
                 >
                   <option value="all">All statuses</option>
-                  <option value="pending">Awaiting CNO Review</option>
+                  <option value="pending">Awaiting {locumApprover} Review</option>
                   <option value="approved">Approved — Send Invites</option>
-                  <option value="declined">Declined by CNO</option>
+                  <option value="declined">Declined by {locumApprover}</option>
                   <option value="invites_sent">Invites Sent</option>
                   <option value="filled">Shift Filled</option>
                   <option value="expired">Time Elapsed</option>
@@ -3120,6 +3133,8 @@ ${sections}
       )}
 
       {/* ── Missed Shifts ────────────────────────────────────────────────── */}
+      {tab === "clock-outs" && <ClockOutReport facility={reportFacility} />}
+
       {tab === "missed" &&
         (() => {
           const nurseMap = new Map(nurses.map((n) => [n.id, n]));

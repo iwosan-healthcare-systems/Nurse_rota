@@ -60,13 +60,15 @@ function archiveFixture({ locked = true, period = true, failArchive = false, rea
       require: (name) =>
         name === "../db"
           ? { connect: async () => client }
-          : {
-              periodShiftReadiness: async () => ({
-                ready,
-                reason: "A scheduled shift has not ended",
-                assignmentId: "a1",
-              }),
-            },
+          : name === "./shift-end-settings"
+            ? { getShiftEndSettings: async () => ({ mode: "auto" }) }
+            : {
+                periodShiftReadiness: async () => ({
+                  ready,
+                  reason: "A scheduled shift has not ended",
+                  assignmentId: "a1",
+                }),
+              },
     },
   );
   return { close: module.exports.closeCompletedPeriod, calls, released: () => released };
@@ -145,7 +147,8 @@ test("archive candidates use full periods, wait for overnight shifts and catch u
   const sql = f.calls.find((c) => c.sql.includes("WITH published")).sql;
   assert.match(sql, /rota_period_start\(d\) AS period_start, rota_period_end\(d\) AS period_end/);
   assert.match(sql, /\(period_end \+ 1\)::timestamp AT TIME ZONE 'Africa\/Lagos'/);
-  assert.match(sql, /sl.expected_end_at > NOW\(\)/);
+  // Manual clock-out keeps open shifts open for the configured hours (0 in automatic mode).
+  assert.match(sql, /sl\.expected_end_at \+ make_interval\(hours => \$1\) > NOW\(\)/);
   assert.match(sql, /nph.period_end = periods.period_end/);
   assert.match(sql, /ORDER BY periods.period_end ASC/);
 });

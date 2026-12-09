@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { PageHeader } from "@/components/PageHeader";
 import { Button } from "@/components/ui/button";
 import { SchedulingConfigurationEditor } from "@/components/settings/SchedulingConfiguration";
+import { GenderBalanceCard } from "@/components/settings/GenderBalanceSettings";
 import { useAuth } from "@/lib/auth-context";
 import { api } from "@/lib/api";
 import type { SchedulingFacility } from "@/lib/scheduling-configuration";
@@ -14,8 +15,13 @@ export const Route = createFileRoute("/_app/scheduling")({
 });
 
 function SchedulingPage() {
-  const { canViewSchedulingConfiguration, canManageSchedulingConfiguration, loading, user } =
-    useAuth();
+  const {
+    canViewSchedulingConfiguration,
+    canManageSchedulingConfiguration,
+    loading,
+    user,
+    isAdmin,
+  } = useAuth();
   const [facilityId, setFacilityId] = useState("");
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -41,6 +47,7 @@ function SchedulingPage() {
         title="Scheduling configuration"
         subtitle="Define how your hospital’s shifts, staff roles and ward requirements fit together."
       />
+      <GenderBalanceCard canEdit={isAdmin} />
       {facilities.isPending ? (
         <p role="status">Loading facilities…</p>
       ) : facilities.isError ? (

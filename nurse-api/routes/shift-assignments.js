@@ -2,6 +2,7 @@ const router = require("express").Router();
 const pool = require("../db");
 const { requireCapability, checkCapability } = require("../middleware/capability");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { withApproverRoles } = require("../lib/approver-recipients");
 const { guardLegacyGeneration } = require("../lib/legacy-generation-guard");
 const { withAssignmentShiftDefinitions } = require("../lib/assignment-shift-definition");
 const { validateConfiguredEdit } = require("../lib/configured-assignment-edit");
@@ -1027,7 +1028,7 @@ router.patch(
 
           bodyHtml = `<p>The rota for <strong>${unitLabel}</strong> (${facilities.join(", ")}), period starting ${periodLabel}, ${
             status === "submitted"
-              ? "has been submitted and is awaiting CNO approval."
+              ? "has been submitted and is awaiting approval."
               : status === "cno_approved"
                 ? "has been approved and is ready to publish."
                 : status === "published"
@@ -1035,7 +1036,9 @@ router.patch(
                   : "has been returned to draft — changes are needed before resubmitting."
           }</p>`;
 
-          for (const role of recipientRoles) {
+          // "cno" means whoever holds the approval permission for this step.
+          const approvalCap = status === "submitted" ? "approve_rota" : "publish_rota";
+          for (const role of await withApproverRoles(pool, recipientRoles, approvalCap)) {
             const { rows: recipients } = await pool.query(
               `SELECT DISTINCT p.id, p.email FROM profiles p
                  JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1

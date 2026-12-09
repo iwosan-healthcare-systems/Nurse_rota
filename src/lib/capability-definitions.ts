@@ -75,7 +75,7 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
   },
   {
     key: "approve_shift_switch",
-    label: "Approve / Reject Shift Switch (CNO approves)",
+    label: "Approve / Reject Shift Switch",
     roles: ["admin", "cno"],
   },
   {
@@ -83,7 +83,11 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
     label: "Submit Rota for Approval",
     roles: ["admin", "head_nurse"],
   },
-  { key: "approve_rota", label: "Approve Rota (CNO review step)", roles: ["admin", "cno"] },
+  {
+    key: "approve_rota",
+    label: "Approve Rota (review step before publishing)",
+    roles: ["admin", "cno"],
+  },
   { key: "publish_rota", label: "Publish Rota", roles: ["admin", "cno"] },
   { key: "revert_published", label: "Revert Published Rota to Draft", roles: ["admin"] },
   {
@@ -93,7 +97,7 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
   },
   {
     key: "grant_rota_edit_access",
-    label: "Grant / Decline Rota Edit Access Requests (CNO)",
+    label: "Grant / Decline Rota Edit Access Requests",
     roles: ["admin", "cno"],
   },
   {
@@ -146,7 +150,7 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
   },
   {
     key: "approve_locum",
-    label: "Approve / Decline Locum Request (CNO)",
+    label: "Approve / Decline Locum Request",
     roles: ["admin", "cno"],
   },
   {
@@ -158,6 +162,16 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
     key: "respond_locum_invite",
     label: "Accept / Decline a Locum Invite (Nurse)",
     roles: SYSTEM_ROLES,
+  },
+  {
+    key: "view_gender_mix_warning",
+    label: 'See "No Male Nurse" Shift Warnings on the Rota (when Gender Mix is on)',
+    roles: ["admin", "cno", "chief_matron", "head_nurse"],
+  },
+  {
+    key: "approve_overtime",
+    label: "Approve / Reject Overtime (late clock-outs)",
+    roles: ["admin", "cno", "chief_matron"],
   },
   {
     key: "view_locum_hours",
@@ -184,7 +198,7 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
   { key: "bulk_create_users", label: "Bulk-Create Logins from Staff List", roles: ["admin"] },
   {
     key: "review_locum_request",
-    label: "Review Locum Request (CNO approve/decline)",
+    label: "Review Locum Request (approve / decline)",
     roles: ["admin", "cno", "chief_matron"],
   },
   {

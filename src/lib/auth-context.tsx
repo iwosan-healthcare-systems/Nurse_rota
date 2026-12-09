@@ -2,6 +2,8 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { api, getToken, clearToken, setHospitalId, clearHospitalId } from "@/lib/api";
 import { preloadHospitalBranding } from "@/lib/hospital-branding";
+import { DEFAULT_CAPABILITIES } from "@/lib/capability-definitions";
+import { approverNameFor } from "@/lib/approver-name";
 import { toast } from "sonner";
 
 // The 10 permanent, undeletable roles seeded into the `roles` table
@@ -84,6 +86,14 @@ interface AuthCtx {
   allRoles: RoleDef[];
   roleLabel: (key: string) => string;
   roleDescription: (key: string) => string;
+  /** Whether this hospital uses the role (true until the role list has loaded). */
+  hospitalHasRole: (key: string) => boolean;
+  /**
+   * Who does the approval behind a permission at this hospital, for wording
+   * such as "awaiting {name} approval": "CNO" when the hospital has a CNO
+   * holding it, else the other role(s) holding it, else "Admin".
+   */
+  approverName: (capabilityKey: string) => string;
   // ── Capability flags (all read from the permissions matrix) ───────────────
   canManageRoles: boolean;
   canDelete: boolean;
@@ -115,6 +125,8 @@ interface AuthCtx {
   canApproveLocum: boolean;
   canSendLocumInvites: boolean;
   canViewLocumHours: boolean;
+  canViewGenderMixWarning: boolean;
+  canApproveOvertime: boolean;
   canViewLocumRequests: boolean;
   canViewReports: boolean;
   canViewAudit: boolean;
@@ -373,6 +385,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     allRoles.find((r) => r.key === key)?.label ?? ROLE_LABELS[key as SystemRole] ?? key;
   const roleDescription = (key: string) =>
     allRoles.find((r) => r.key === key)?.description ?? ROLE_DESCRIPTIONS[key as SystemRole] ?? "";
+  const hospitalHasRole = (key: string) =>
+    allRoles.length === 0 || allRoles.some((r) => r.key === key);
+  const approverName = (capabilityKey: string) => {
+    const holders =
+      capabilities.find((c) => c.key === capabilityKey)?.roles ??
+      DEFAULT_CAPABILITIES.find((c) => c.key === capabilityKey)?.roles ??
+      [];
+    return approverNameFor(holders, hospitalHasRole, roleLabel);
+  };
 
   const value: AuthCtx = {
     hospitalId: user?.hospital_id ?? null,
@@ -398,6 +419,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     allRoles,
     roleLabel,
     roleDescription,
+    hospitalHasRole,
+    approverName,
     canManageRoles: cap("manage_roles", ["admin", "service_support"]),
     canDelete: cap("delete_staff", ["admin"]),
     canManageStaff: cap("manage_staff", ["admin", "hr_admin"]),
@@ -468,6 +491,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     canApproveLocum: cap("approve_locum", ["admin", "cno"]),
     canSendLocumInvites: cap("send_locum_invites", ["admin", "chief_matron"]),
     canViewLocumHours: cap("view_locum_hours", ["admin", "cno", "chief_matron", "hr_admin"]),
+    canApproveOvertime: cap("approve_overtime", ["admin", "cno", "chief_matron"]),
+    canViewGenderMixWarning: cap("view_gender_mix_warning", [
+      "admin",
+      "cno",
+      "chief_matron",
+      "head_nurse",
+    ]),
     canViewLocumRequests: cap("view_locum_requests", [
       "admin",
       "cno",

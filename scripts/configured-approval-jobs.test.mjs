@@ -80,6 +80,7 @@ for (const mode of ["blocked", "dry", "valid"])
           resolveUnitNurseIds: async () => ["n1"],
         },
         "../lib/mailer": { sendMail: async (message) => mail.push(message), portalUrl: () => "" },
+        "../lib/approver-recipients": { withApproverRoles: async (db, roles) => roles },
         "../lib/rota-job-pause": {},
         "../lib/configured-assignment-batch": {
           applyValidatedAssignmentBatch: async (db, options) => {

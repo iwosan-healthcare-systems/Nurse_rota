@@ -140,10 +140,11 @@ function todayYmd() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+// {approver}: whoever approves locum requests at this hospital (e.g. "CNO").
 const STATUS_LABEL: Record<LocumStatus, string> = {
-  pending: "Awaiting CNO Review",
+  pending: "Awaiting {approver} Review",
   approved: "Approved — Send Invites",
-  declined: "Declined by CNO",
+  declined: "Declined by {approver}",
   invites_sent: "Invites Sent",
   filled: "Shift Filled",
   expired: "Time Elapsed",
@@ -199,8 +200,10 @@ function LocumPage() {
     canViewLocumHours,
     canViewLocumRequests,
     canManageWards,
+    approverName,
   } = useAuth();
   const qc = useQueryClient();
+  const locumApprover = approverName("approve_locum");
 
   const isMatron = canRequestLocum;
   const isCNO = canApproveLocum;
@@ -349,7 +352,7 @@ function LocumPage() {
       "Locum shift requested",
       `${form.ward} · ${locumShiftLabel(form)} · ${fmtDate(form.shift_date)}`,
     );
-    toast.success("Locum request submitted to CNO for review.");
+    toast.success(`Locum request submitted to ${locumApprover} for review.`);
     qc.invalidateQueries({ queryKey: ["locum-my"] });
     qc.invalidateQueries({ queryKey: ["locum-pending"] });
     qc.invalidateQueries({ queryKey: ["locum-all"] });
@@ -361,7 +364,7 @@ function LocumPage() {
     await api.patch(`/locum/requests/${req.id}`, {
       status: "approved",
       reviewed_by: user!.id,
-      reviewed_by_name: fullName ?? user!.email ?? "CNO",
+      reviewed_by_name: fullName ?? user!.email ?? "Reviewer",
       reviewed_at: new Date().toISOString(),
     });
 
@@ -389,7 +392,7 @@ function LocumPage() {
     await api.patch(`/locum/requests/${req.id}`, {
       status: "declined",
       reviewed_by: user!.id,
-      reviewed_by_name: fullName ?? user!.email ?? "CNO",
+      reviewed_by_name: fullName ?? user!.email ?? "Reviewer",
       reviewed_at: new Date().toISOString(),
       decline_reason: reason,
     });
@@ -1157,6 +1160,7 @@ function RequestCard({
   onReview?: (req: LocumRequest, action: "approve" | "decline") => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const locumApprover = useAuth().approverName("approve_locum");
 
   // Fetch the invite list when expanded and invites have been sent
   const showInvites =
@@ -1191,7 +1195,7 @@ function RequestCard({
                 STATUS_COLOR[req.status],
               )}
             >
-              {STATUS_LABEL[req.status]}
+              {STATUS_LABEL[req.status].replace("{approver}", locumApprover)}
             </span>
           </div>
           <p className="text-xs text-muted-foreground">
@@ -1403,6 +1407,7 @@ function CreateRequestModal({
   onClose: () => void;
   onSubmit: (form: NewLocumRequest) => Promise<void>;
 }) {
+  const locumApprover = useAuth().approverName("approve_locum");
   // Derive unique facility list from the filtered wards prop
   const facilities = [...new Set(wards.map((w) => w.facility).filter(Boolean))] as string[];
 
@@ -1608,7 +1613,7 @@ function CreateRequestModal({
             className="inline-flex items-center gap-2 h-10 flex-1 justify-center rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 disabled:opacity-50"
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-            Submit to CNO
+            Submit to {locumApprover}
           </button>
           <button
             type="button"

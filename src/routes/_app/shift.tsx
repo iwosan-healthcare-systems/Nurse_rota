@@ -1,7 +1,8 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { PageHeader } from "@/components/PageHeader";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
+import { fmtMinutes, minutesPastEnd, useShiftEndSettings } from "@/lib/shift-end";
 import { rotaToday } from "@/lib/rota-window";
 import {
   assignmentScheduledHours,
@@ -66,6 +67,12 @@ type ShiftLog = {
   is_swap: boolean;
   swap_note: string | null;
   is_missed: boolean;
+  // Manual clock-out (shift_end_settings.mode = "manual").
+  actual_ended_at?: string | null;
+  late_clock_out_reason?: string | null;
+  overtime_minutes?: number | null;
+  overtime_status?: "pending" | "approved" | "rejected" | null;
+  overtime_approved_minutes?: number | null;
 };
 
 type Assignment = AssignmentDefinition & {
@@ -185,6 +192,15 @@ function ShiftPage() {
     reason: string;
     capturedMinutes: number;
   }>({ open: false, reason: "", capturedMinutes: 0 });
+  // How shifts end at this hospital: automatically, or by staff clocking out.
+  const { settings: shiftEnd, isLoading: shiftEndLoading } = useShiftEndSettings();
+  const manualClockOut = shiftEnd.mode === "manual";
+  // Clocking out after the scheduled end (manual mode) asks why.
+  const [lateClockOut, setLateClockOut] = useState<{ open: boolean; reason: string }>({
+    open: false,
+    reason: "",
+  });
+  const [ending, setEnding] = useState(false);
 
   // Live clock tick every minute
   useEffect(() => {
@@ -289,9 +305,9 @@ function ShiftPage() {
     refetchInterval: 30000,
     queryFn: async () => {
       const arr = await api
-        .get<
-          { id: string; shift: string; ward: string; facility: string }[]
-        >(`/locum/requests?accepted_by_nurse_id=${nurseId}&shift_date=${today}&status=filled&limit=1`)
+        .get<{ id: string; shift: string; ward: string; facility: string }[]>(
+          `/locum/requests?accepted_by_nurse_id=${nurseId}&shift_date=${today}&status=filled&limit=1`,
+        )
         .catch(() => []);
       return arr[0] ?? null;
     },
@@ -309,9 +325,9 @@ function ShiftPage() {
     enabled: !!nurseId,
     queryFn: async () => {
       const rows = await api
-        .get<
-          { id: string; nurse_name: string; reason: string }[]
-        >(`/leave-requests?status=Approved&from_date=${today}&type=Swap&reason_like=${encodeURIComponent(`SHIFT_SWITCH|${nurseId}|`)}&limit=1`)
+        .get<{ id: string; nurse_name: string; reason: string }[]>(
+          `/leave-requests?status=Approved&from_date=${today}&type=Swap&reason_like=${encodeURIComponent(`SHIFT_SWITCH|${nurseId}|`)}&limit=1`,
+        )
         .catch(() => []);
       if (!rows.length) return null;
       const row = rows[0];
@@ -364,9 +380,9 @@ function ShiftPage() {
     queryFn: async () => {
       const { start: periodStart, end: pe } = livePeriod!;
       return api
-        .get<
-          ShiftLog[]
-        >(`/shift-logs?nurse_id=${nurseId}&is_locum=false&from=${periodStart}&to=${pe}`)
+        .get<ShiftLog[]>(
+          `/shift-logs?nurse_id=${nurseId}&is_locum=false&from=${periodStart}&to=${pe}`,
+        )
         .catch(() => []);
     },
   });
@@ -379,16 +395,25 @@ function ShiftPage() {
     .filter((l) => l.is_leave)
     .reduce((s, l) => s + Number(l.hours_logged ?? 0), 0);
   const missedPeriodCount = currentPeriodLogs.filter((l) => l.is_missed).length;
+  // Overtime is kept apart from the hours above: approved minutes, and minutes awaiting review.
+  const approvedOvertimeMinutes = currentPeriodLogs
+    .filter((l) => l.overtime_status === "approved")
+    .reduce((s, l) => s + Number(l.overtime_approved_minutes ?? 0), 0);
+  const pendingOvertimeMinutes = currentPeriodLogs
+    .filter((l) => l.overtime_status === "pending")
+    .reduce((s, l) => s + Number(l.overtime_minutes ?? 0), 0);
 
   // ── Auto-end: check every minute whether the shift's expected end has passed ──
+  // Only in automatic mode; with manual clock-out staff end the shift themselves.
   useEffect(() => {
+    if (shiftEndLoading || manualClockOut) return;
     if (!shiftLog || shiftLog.ended_at || autoEndingRef.current) return;
     const expectedEnd = new Date(shiftLog.expected_end_at);
     if (now < expectedEnd) return;
     autoEndingRef.current = true;
     void endShift(shiftLog, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [now]);
+  }, [now, shiftEndLoading, manualClockOut]);
 
   // ── Auto-record missed shift (0 hours) once the shift window has closed ─────
   useEffect(() => {
@@ -592,24 +617,49 @@ function ShiftPage() {
     }
   }
 
-  async function endShift(log: ShiftLog, isAuto = false) {
+  // End / Clock Out. With manual clock-out, a clock-out past the grace period
+  // after the scheduled end first asks for a reason.
+  function handleEndClick(log: ShiftLog) {
+    if (
+      manualClockOut &&
+      minutesPastEnd(log.expected_end_at, new Date()) > shiftEnd.late_grace_minutes
+    )
+      return setLateClockOut({ open: true, reason: "" });
+    void endShift(log);
+  }
+
+  async function endShift(log: ShiftLog, isAuto = false, lateReason?: string) {
+    if (ending) return;
     const endedAt = isAuto ? new Date(log.expected_end_at) : new Date();
     let hours = hoursLogged(log.started_at, endedAt.toISOString());
     let creditedByServer = false;
+    let overtimeMinutes = 0;
 
+    setEnding(true);
     try {
-      const saved = await api.patch<{ hours_logged: number; hours_credited_by_server?: boolean }>(
-        `/shift-logs/${log.id}`,
-        {
-          ended_at: endedAt.toISOString(),
-          hours_logged: hours,
-        },
-      );
+      const saved = await api.patch<{
+        hours_logged: number;
+        hours_credited_by_server?: boolean;
+        overtime_minutes?: number | null;
+      }>(`/shift-logs/${log.id}`, {
+        ended_at: endedAt.toISOString(),
+        hours_logged: hours,
+        ...(lateReason?.trim() ? { late_clock_out_reason: lateReason.trim() } : {}),
+      });
       hours = Number(saved.hours_logged);
       creditedByServer = !!saved.hours_credited_by_server;
+      overtimeMinutes = Number(saved.overtime_minutes ?? 0);
     } catch (e) {
+      // The server found the clock-out late (e.g. the page's clock was behind).
+      if (e instanceof ApiError && e.code === "late_clock_out_reason_required") {
+        setLateClockOut({ open: true, reason: lateReason ?? "" });
+        return toast.error("Please give a reason for clocking out after the scheduled end.");
+      }
       return toast.error(e instanceof Error ? e.message : "Failed to end shift");
+    } finally {
+      setEnding(false);
     }
+    setLateClockOut({ open: false, reason: "" });
 
     // Locum and swap-coverage hours are tracked separately — do not add to the nurse's regular monthly total.
     if (nurseId && !log.is_locum && !log.is_swap && !creditedByServer)
@@ -618,10 +668,16 @@ function ShiftPage() {
         .catch(() => {});
 
     if (!isAuto) {
-      toast.success(`Shift ended — ${fmtHours(hours)} logged`);
+      toast.success(
+        `Shift ended — ${fmtHours(hours)} logged${
+          overtimeMinutes ? ` · ${fmtMinutes(overtimeMinutes)} overtime sent for review` : ""
+        }`,
+      );
       void logAudit(
-        "Ended shift",
-        `${fullName ?? "Nurse"} — ${shiftTypeLabel(log.shift_type)} shift on ${fmtDate(log.shift_date)} (${fmtHours(hours)})`,
+        overtimeMinutes ? "Clocked out late" : "Ended shift",
+        `${fullName ?? "Nurse"} — ${shiftTypeLabel(log.shift_type)} shift on ${fmtDate(log.shift_date)} (${fmtHours(hours)}${
+          overtimeMinutes ? `, ${fmtMinutes(overtimeMinutes)} overtime: ${lateReason?.trim()}` : ""
+        })`,
       );
     }
     qc.invalidateQueries({ queryKey: ["my-shift-log"] });
@@ -694,6 +750,9 @@ function ShiftPage() {
   const elapsed = isActive
     ? fmtDuration(Math.max(0, now.getTime() - new Date(shiftLog.started_at).getTime()))
     : null;
+  // Manual clock-out: how long the open shift has run past its scheduled end.
+  const pastEndMinutes = isActive ? minutesPastEnd(shiftLog.expected_end_at, now) : 0;
+  const pastScheduledEnd = isActive && now.getTime() >= Date.parse(shiftLog.expected_end_at);
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -777,6 +836,12 @@ function ShiftPage() {
         {/* Active shift info */}
         {isActive && (
           <>
+            {shiftLog.shift_date.slice(0, 10) !== (assignment?.shift_date ?? "").slice(0, 10) && (
+              <p className="mb-2 text-xs font-medium text-muted-foreground">
+                Still clocked in to your {shiftTypeLabel(shiftLog.shift_type)} shift of{" "}
+                {fmtDate(shiftLog.shift_date)}
+              </p>
+            )}
             <div className="grid grid-cols-3 gap-3 mb-3">
               <div className="rounded-lg border bg-muted/30 px-3 py-2.5 text-center">
                 <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Started</p>
@@ -801,6 +866,25 @@ function ShiftPage() {
                   {shiftLog.late_reason && (
                     <p className="text-amber-700 text-xs mt-0.5">{shiftLog.late_reason}</p>
                   )}
+                </div>
+              </div>
+            )}
+            {manualClockOut && pastScheduledEnd && (
+              <div className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 mb-3 text-sm dark:border-sky-900 dark:bg-sky-950/30">
+                <Clock className="h-4 w-4 text-sky-600 mt-0.5 shrink-0" />
+                <div className="text-sky-900 dark:text-sky-200">
+                  <p className="font-semibold">
+                    {pastEndMinutes > 0
+                      ? `Past the scheduled end by ${fmtMinutes(pastEndMinutes)}`
+                      : "Your shift has reached its scheduled end"}
+                  </p>
+                  <p className="text-xs mt-0.5">
+                    Clock out when you finish.
+                    {shiftEnd.late_grace_minutes > 0
+                      ? ` After ${fmtMinutes(shiftEnd.late_grace_minutes)} past the end you'll be asked why,`
+                      : " You'll be asked why,"}{" "}
+                    and the extra time goes for overtime review.
+                  </p>
                 </div>
               </div>
             )}
@@ -837,6 +921,25 @@ function ShiftPage() {
                 </p>
               </div>
             </div>
+            {shiftLog.overtime_minutes ? (
+              <div className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 mb-3 text-sm dark:border-sky-900 dark:bg-sky-950/30">
+                <Timer className="h-4 w-4 text-sky-600 mt-0.5 shrink-0" />
+                <div className="text-sky-900 dark:text-sky-200">
+                  <p className="font-semibold">
+                    Clocked out at {fmtTime(shiftLog.actual_ended_at ?? shiftLog.ended_at!)} ·{" "}
+                    {fmtMinutes(shiftLog.overtime_minutes)} overtime{" "}
+                    {shiftLog.overtime_status === "approved"
+                      ? `approved (${fmtMinutes(shiftLog.overtime_approved_minutes ?? shiftLog.overtime_minutes)})`
+                      : shiftLog.overtime_status === "rejected"
+                        ? "not approved"
+                        : "awaiting review"}
+                  </p>
+                  {shiftLog.late_clock_out_reason && (
+                    <p className="text-xs mt-0.5">{shiftLog.late_clock_out_reason}</p>
+                  )}
+                </div>
+              </div>
+            ) : null}
             {shiftLog.is_late && (
               <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 mb-3 text-sm">
                 <AlertTriangle className="h-4 w-4 text-amber-600 mt-0.5 shrink-0" />
@@ -865,8 +968,54 @@ function ShiftPage() {
         )}
 
         {/* Action buttons */}
-        {hasShiftToday && !isEnded && !isShiftMissed && (
+        {/* An open shift can always be ended, also after its scheduled end. */}
+        {(isActive || (hasShiftToday && !isEnded && !isShiftMissed)) && (
           <div className="space-y-3">
+            {/* Late clock-out reason (manual clock-out, past the scheduled end) */}
+            {isActive && lateClockOut.open && (
+              <div className="rounded-lg border border-sky-200 bg-sky-50 p-4 space-y-3 dark:border-sky-900 dark:bg-sky-950/30">
+                <div className="flex items-start gap-2">
+                  <Clock className="h-4 w-4 text-sky-600 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="text-sm font-semibold text-sky-900 dark:text-sky-200">
+                      Clocking out {fmtMinutes(pastEndMinutes)} after the scheduled end (
+                      {fmtTime(shiftLog.expected_end_at)})
+                    </p>
+                    <p className="text-xs text-sky-800 dark:text-sky-300 mt-0.5">
+                      Say why you stayed late. Your hours are credited to the scheduled end; the
+                      extra time goes to your manager for overtime approval.
+                    </p>
+                  </div>
+                </div>
+                <textarea
+                  value={lateClockOut.reason}
+                  onChange={(e) => setLateClockOut((d) => ({ ...d, reason: e.target.value }))}
+                  placeholder="e.g. Patient emergency, handover overran, waiting for relief staff…"
+                  maxLength={500}
+                  className="w-full rounded-md border border-sky-200 bg-white px-3 py-2 text-sm resize-none focus:outline-none focus:ring-2 focus:ring-sky-400 dark:bg-background"
+                  rows={2}
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void endShift(shiftLog, false, lateClockOut.reason)}
+                    disabled={!lateClockOut.reason.trim() || ending}
+                    className="flex-1 h-9 rounded-md bg-sky-600 text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 hover:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
+                  >
+                    <StopCircle className="h-4 w-4" />{" "}
+                    {ending ? "Clocking out…" : "Confirm & Clock Out"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLateClockOut({ open: false, reason: "" })}
+                    className="px-4 h-9 rounded-md border text-sm font-medium hover:bg-muted transition"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Late reason prompt — shown when nurse is overdue and clicks Start */}
             {lateDialog.open && (
               <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 space-y-3">
@@ -959,13 +1108,20 @@ function ShiftPage() {
                   )}
                 </button>
               )}
-              {isActive && (
+              {isActive && !lateClockOut.open && (
                 <button
                   type="button"
-                  onClick={() => endShift(shiftLog!)}
-                  className="flex-1 h-11 rounded-lg border border-destructive/40 text-destructive text-sm font-semibold inline-flex items-center justify-center gap-2 hover:bg-destructive/5 transition"
+                  disabled={ending}
+                  onClick={() => handleEndClick(shiftLog)}
+                  className={cn(
+                    "flex-1 h-11 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition disabled:opacity-50",
+                    pastScheduledEnd
+                      ? "bg-sky-600 text-white hover:bg-sky-700"
+                      : "border border-destructive/40 text-destructive hover:bg-destructive/5",
+                  )}
                 >
-                  <StopCircle className="h-5 w-5" /> End Shift Early
+                  <StopCircle className="h-5 w-5" />{" "}
+                  {ending ? "Ending…" : pastScheduledEnd ? "Clock Out" : "End Shift Early"}
                 </button>
               )}
             </div>
@@ -1010,7 +1166,10 @@ function ShiftPage() {
             shifts completed
             {missedPeriodCount > 0 && ` · ${missedPeriodCount} missed`}
           </p>
-          {(swapPeriodHours > 0 || leavePeriodHours > 0) && (
+          {(swapPeriodHours > 0 ||
+            leavePeriodHours > 0 ||
+            approvedOvertimeMinutes > 0 ||
+            pendingOvertimeMinutes > 0) && (
             <div className="mt-2 flex flex-wrap gap-1.5">
               {swapPeriodHours > 0 && (
                 <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-sky-700 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded-full">
@@ -1021,6 +1180,16 @@ function ShiftPage() {
               {leavePeriodHours > 0 && (
                 <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-full">
                   {fmtHours(leavePeriodHours)} leave
+                </span>
+              )}
+              {approvedOvertimeMinutes > 0 && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-violet-700 bg-violet-50 border border-violet-200 px-1.5 py-0.5 rounded-full">
+                  {fmtMinutes(approvedOvertimeMinutes)} overtime approved
+                </span>
+              )}
+              {pendingOvertimeMinutes > 0 && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-full">
+                  {fmtMinutes(pendingOvertimeMinutes)} overtime awaiting review
                 </span>
               )}
             </div>
@@ -1175,6 +1344,7 @@ type EndModal = {
   nurseName: string;
   logId: string;
   startedAt: string;
+  expectedEnd: string;
   isLocum: boolean;
   isSwap: boolean;
 };
@@ -1187,8 +1357,10 @@ function AllNursesShiftView() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [endModal, setEndModal] = useState<EndModal | null>(null);
   const [endTimeInput, setEndTimeInput] = useState("");
+  const [endReason, setEndReason] = useState("");
   const [saving, setSaving] = useState(false);
   const qc = useQueryClient();
+  const { settings: shiftEnd } = useShiftEndSettings();
 
   const { data: nurses = [] } = useQuery<NurseRow[]>({
     queryKey: ["nurses"],
@@ -1254,9 +1426,9 @@ function AllNursesShiftView() {
       const periodStart = livePeriod!.start;
       const periodEnd = livePeriod!.end;
       return api
-        .get<
-          (AssignmentDefinition & { nurse_id: string })[]
-        >(`/shift-assignments?from=${periodStart}&to=${periodEnd}&status=published&include_shift_definition=true`)
+        .get<(AssignmentDefinition & { nurse_id: string })[]>(
+          `/shift-assignments?from=${periodStart}&to=${periodEnd}&status=published&include_shift_definition=true`,
+        )
         .catch(() => []);
     },
   });
@@ -1276,11 +1448,13 @@ function AllNursesShiftView() {
     const now = new Date();
     const local = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}T${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
     setEndTimeInput(local);
+    setEndReason("");
     setEndModal({
       nurseId,
       nurseName,
       logId: active.logId,
       startedAt: active.startedAt,
+      expectedEnd: active.expectedEnd,
       isLocum: active.isLocum,
       isSwap: active.isSwap,
     });
@@ -1302,6 +1476,7 @@ function AllNursesShiftView() {
         {
           ended_at: endedAt.toISOString(),
           hours_logged: hours,
+          ...(endReason.trim() ? { late_clock_out_reason: endReason.trim() } : {}),
         },
       );
       hours = Number(saved.hours_logged);
@@ -1547,17 +1722,47 @@ function AllNursesShiftView() {
                       Math.max(
                         0,
                         Math.round(
-                          ((new Date(endTimeInput).getTime() -
+                          ((Math.min(
+                            new Date(endTimeInput).getTime(),
+                            Date.parse(endModal.expectedEnd),
+                          ) -
                             new Date(endModal.startedAt).getTime()) /
                             3600000) *
                             100,
                         ) / 100,
                       ),
                     )}
-                  </span>
+                  </span>{" "}
+                  (to the scheduled end at {fmtTime(endModal.expectedEnd)} at most)
                 </p>
               )}
             </div>
+            {endTimeInput &&
+              shiftEnd.mode === "manual" &&
+              minutesPastEnd(endModal.expectedEnd, new Date(endTimeInput)) >
+                shiftEnd.late_grace_minutes && (
+                <div className="space-y-1">
+                  <label
+                    className="text-xs text-muted-foreground uppercase tracking-wide font-medium"
+                    htmlFor="end-reason-input"
+                  >
+                    Reason for the late clock-out (optional)
+                  </label>
+                  <textarea
+                    id="end-reason-input"
+                    value={endReason}
+                    onChange={(e) => setEndReason(e.target.value)}
+                    maxLength={500}
+                    rows={2}
+                    placeholder="Left blank: recorded as ended by a manager"
+                    className="w-full px-3 py-2 rounded-md border bg-background text-sm resize-none outline-none focus:ring-2 focus:ring-ring"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {fmtMinutes(minutesPastEnd(endModal.expectedEnd, new Date(endTimeInput)))} past
+                    the scheduled end will go for overtime review.
+                  </p>
+                </div>
+              )}
             <div className="flex gap-2 justify-end">
               <button
                 type="button"

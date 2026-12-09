@@ -298,6 +298,8 @@ const SETUP_KEYS = [
   "shift_reminder_settings",
   "capabilities",
   "menu_permissions",
+  "gender_balance",
+  "shift_end_settings",
 ];
 const parseSetting = (value) => {
   if (typeof value !== "string") return value;

@@ -5,6 +5,7 @@ const { sendMail, portalUrl } = require("../lib/mailer");
 const { recordConfiguredMissedShifts } = require("../lib/configured-missed-shifts");
 const { creditConfiguredLeave } = require("../lib/configured-leave-credit");
 const { escapeReminderHtml } = require("../lib/configured-shift-reminders");
+const { getShiftEndSettings } = require("../lib/shift-end-settings");
 
 const SHIFT_TYPE_LABELS = { M: "Morning", N: "Night" };
 
@@ -91,17 +92,26 @@ async function autoEndOverdueShifts() {
 
 async function runAutoEndOverdueShifts() {
   try {
-    const result = await pool.query(`
+    // Automatic mode ends shifts at their scheduled end. Manual mode leaves
+    // them for staff to clock out, closing only shifts nobody clocked out of
+    // (credited to the scheduled end, no overtime) after the configured hours.
+    const shiftEnd = await getShiftEndSettings(pool);
+    const manual = shiftEnd.mode === "manual";
+    const result = await pool.query(
+      `
       UPDATE shift_logs
       SET
         ended_at     = expected_end_at,
+        end_method   = $1,
         hours_logged = CASE WHEN scheduling_definition IS NOT NULL THEN configured_attendance_hours(scheduling_definition,started_at,expected_end_at) ELSE ROUND(
           EXTRACT(EPOCH FROM (expected_end_at - started_at)) / 3600 * 100
         ) / 100 END
       WHERE ended_at IS NULL
-        AND expected_end_at < NOW()
+        AND expected_end_at + make_interval(hours => $2) < NOW()
       RETURNING id, nurse_id, hours_logged, is_locum, is_swap
-    `);
+    `,
+      [manual ? "not_clocked_out" : "auto", manual ? shiftEnd.close_forgotten_after_hours : 0],
+    );
 
     for (const row of result.rows) {
       if (!row.is_locum && !row.is_swap && row.hours_logged > 0) {
@@ -120,8 +130,11 @@ async function runAutoEndOverdueShifts() {
       await pool
         .query(
           `INSERT INTO audit_logs (actor_name, action, target)
-           VALUES ('system', 'Shifts auto-ended', $1)`,
-          [`${result.rowCount} shift(s) closed`],
+           VALUES ('system', $1, $2)`,
+          [
+            manual ? "Shifts closed (not clocked out)" : "Shifts auto-ended",
+            `${result.rowCount} shift(s) closed`,
+          ],
         )
         .catch((err) => console.error("[auto-end] audit log failed:", err.message));
     }

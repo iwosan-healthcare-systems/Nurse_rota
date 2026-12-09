@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { GENDER_LABELS, GENDER_STYLE, useGenderBalance, type Gender } from "@/lib/gender-balance";
 import { useHospitalFacilities } from "@/lib/use-hospital-facilities";
 import {
   assignmentScheduledHours,
@@ -189,7 +190,46 @@ type Nurse = {
   hours_this_month: number;
   target_hours: number;
   profile_id?: string | null;
+  gender?: Gender | null;
 };
+
+/** "M", "male", "Man"… from a spreadsheet; blank when not recognised. */
+function normalizeGender(raw: string): Gender | "" {
+  const v = raw.trim().toLowerCase();
+  if (["m", "male", "man"].includes(v)) return "male";
+  if (["f", "female", "woman"].includes(v)) return "female";
+  return "";
+}
+
+function GenderField({
+  id,
+  value,
+  onChange,
+}: {
+  id: string;
+  value: Gender | "";
+  onChange: (v: Gender | "") => void;
+}) {
+  return (
+    <Field
+      id={id}
+      label="Gender"
+      hint="Optional. Used by the gender mix on the rota, if your hospital turns it on."
+    >
+      <select
+        id={id}
+        title="Gender"
+        value={value}
+        onChange={(e) => onChange(e.target.value as Gender | "")}
+        className={inputCls}
+      >
+        <option value="">— Not recorded —</option>
+        <option value="male">Male</option>
+        <option value="female">Female</option>
+      </select>
+    </Field>
+  );
+}
 
 function StaffPage() {
   const {
@@ -227,6 +267,12 @@ function StaffPage() {
     queryKey: ["nurses"],
     queryFn: () => api.get<Nurse[]>("/nurses"),
   });
+  // Gender shows here only when the hospital uses the gender mix on the rota.
+  const { settings: genderMix } = useGenderBalance();
+  const noGenderCount = genderMix.enabled
+    ? nurses.filter((n) => (lockedFacility ? n.facility === lockedFacility : true) && !n.gender)
+        .length
+    : 0;
 
   // Locked roles always see their own facility regardless of the dropdown state.
   const effectiveFilterFacility = lockedFacility ?? filterFacility;
@@ -502,6 +548,13 @@ function StaffPage() {
           </>
         }
       />
+      {canManageStaff && noGenderCount > 0 && (
+        <p className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+          {noGenderCount} staff member{noGenderCount === 1 ? " has" : "s have"} no gender recorded.
+          The rota's gender mix counts and "no male nurse" warnings are only accurate once
+          everyone's gender is set (Edit, or the Gender column in an Excel upload).
+        </p>
+      )}
 
       {(canEditTargetHours || canManageStaff) && <UpcomingTargetNotice />}
 
@@ -671,6 +724,14 @@ function StaffPage() {
                             .join("")}
                         </div>
                         <span className="truncate">{n.name}</span>
+                        {genderMix.enabled && n.gender && (
+                          <span
+                            className={`text-[10px] font-semibold ${GENDER_STYLE[n.gender].text}`}
+                            title={GENDER_LABELS[n.gender]}
+                          >
+                            {n.gender === "male" ? "M" : "F"}
+                          </span>
+                        )}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-muted-foreground hidden md:table-cell">
@@ -1003,6 +1064,7 @@ function AddNurseModal({
   const [name, setName] = useState("");
   const [employeeId, setEmployeeId] = useState("");
   const [email, setEmail] = useState("");
+  const [gender, setGender] = useState<Gender | "">("");
   const [role, setRole] = useState("Nurse");
   const [facility, setFacility] = useState("");
   const [nurseWards, setNurseWards] = useState<string[]>([]);
@@ -1026,6 +1088,7 @@ function AddNurseModal({
         name,
         employee_id: employeeId || null,
         email: email || null,
+        gender: gender || null,
         role,
         facility: facility || null,
         ward: noWard ? null : formatWards(nurseWards),
@@ -1077,6 +1140,7 @@ function AddNurseModal({
             className={inputCls}
           />
         </Field>
+        <GenderField id="nurse-gender" value={gender} onChange={setGender} />
         <Field id="nurse-role" label="Role">
           <select
             id="nurse-role"
@@ -1156,6 +1220,7 @@ function EditNurseModal({
   const [name, setName] = useState(nurse.name);
   const [employeeId, setEmployeeId] = useState(nurse.employee_id ?? "");
   const [email, setEmail] = useState(nurse.email ?? "");
+  const [gender, setGender] = useState<Gender | "">(nurse.gender ?? "");
   const [role, setRole] = useState(nurse.role);
   const [facility, setFacility] = useState(nurse.facility ?? "");
   const [nurseWards, setNurseWards] = useState<string[]>(parseWards(nurse.ward));
@@ -1179,6 +1244,7 @@ function EditNurseModal({
         name,
         employee_id: employeeId || null,
         email: email || null,
+        gender: gender || null,
         role,
         facility: facility || null,
         ward: noWard ? null : formatWards(nurseWards),
@@ -1228,6 +1294,7 @@ function EditNurseModal({
             className={inputCls}
           />
         </Field>
+        <GenderField id="edit-gender" value={gender} onChange={setGender} />
         <Field id="edit-role" label="Role">
           <select
             id="edit-role"
@@ -1322,6 +1389,7 @@ function UploadModal({
       role: string;
       ward: string;
       email: string;
+      gender: Gender | "";
       wardMatched: boolean;
     }[]
   >([]);
@@ -1404,6 +1472,7 @@ function UploadModal({
             role: normalizeRole(get("role", "position")),
             ward: normalizedWard,
             email: get("email", "email address"),
+            gender: normalizeGender(get("gender", "sex")),
             wardMatched,
           };
         })
@@ -1427,6 +1496,7 @@ function UploadModal({
           name: r.name,
           employee_id: r.employee_id || null,
           email: r.email || null,
+          gender: r.gender || null,
           role: r.role,
           facility,
           ward: r.ward || null,
@@ -1469,7 +1539,8 @@ function UploadModal({
           <code className="text-foreground">.csv</code> with headers: <strong>Name</strong>,{" "}
           <strong>Employee ID</strong> <span className="text-xs">(optional)</span>,{" "}
           <strong>Role</strong>, <strong>Ward</strong>, <strong>Email</strong>{" "}
-          <span className="text-xs">(optional)</span>.
+          <span className="text-xs">(optional)</span>, <strong>Gender</strong>{" "}
+          <span className="text-xs">(optional: Male or Female)</span>.
         </p>
         <input
           ref={fileRef}
@@ -1802,6 +1873,12 @@ function generatePassword(): string {
 }
 
 function CreateLoginModal({ nurse, onClose }: { nurse: Nurse; onClose: () => void }) {
+  // Only roles this hospital uses (e.g. no CNO where there isn't one), with its own labels.
+  const { hospitalHasRole, roleLabel } = useAuth();
+  const roleOptions = LOGIN_ROLE_OPTIONS.filter((o) => hospitalHasRole(o.value)).map((o) => ({
+    value: o.value,
+    label: roleLabel(o.value),
+  }));
   const [email, setEmail] = useState(nurse.email ?? "");
   const [password, setPassword] = useState(() => generatePassword());
   const [role, setRole] = useState("nurse");
@@ -1933,7 +2010,7 @@ function CreateLoginModal({ nurse, onClose }: { nurse: Nurse; onClose: () => voi
             onChange={(e) => setRole(e.target.value)}
             className={cls}
           >
-            {LOGIN_ROLE_OPTIONS.map((o) => (
+            {roleOptions.map((o) => (
               <option key={o.value} value={o.value}>
                 {o.label}
               </option>

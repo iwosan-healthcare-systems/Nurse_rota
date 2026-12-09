@@ -213,6 +213,8 @@ const SETTING_LABELS = {
   shift_reminder_settings: "Reminders",
   capabilities: "Permissions",
   menu_permissions: "Menu access",
+  gender_balance: "Gender mix on the rota",
+  shift_end_settings: "How shifts end (clock-out)",
 };
 const human = (v) =>
   String(v)

@@ -8,6 +8,22 @@ import { useAuth, type AppRole } from "@/lib/auth-context";
 import { DEFAULT_CAPABILITIES } from "@/lib/capability-definitions";
 import { NAV_DEFINITIONS, getEffectiveRoles } from "@/lib/menu-permissions";
 import { HospitalLogoField } from "./HospitalLogoField";
+import { GenderBalanceFields } from "@/components/settings/GenderBalanceSettings";
+import { ShiftEndFields } from "@/components/settings/ShiftEndSettings";
+import {
+  SHIFT_END_DEFAULTS,
+  normalizeShiftEndSettings,
+  shiftEndDraft,
+  shiftEndFromDraft,
+  type ShiftEndDraft,
+  type ShiftEndSettings,
+} from "@/lib/shift-end";
+import {
+  GENDER_BALANCE_OFF,
+  GENDER_BALANCE_PARTS,
+  normalizeGenderBalance,
+  type GenderBalance,
+} from "@/lib/gender-balance";
 
 // Every setting a hospital runs on is entered here. Nothing is copied from
 // another hospital and no field is pre-filled; the server validates the same.
@@ -93,6 +109,8 @@ type SavedSetup = {
     shift_reminder_settings?: { missed_shift_hours?: number; upcoming_shift_minutes?: number };
     capabilities?: { key: string; roles: string[] }[];
     menu_permissions?: Record<string, string[]>;
+    gender_balance?: Partial<GenderBalance>;
+    shift_end_settings?: Partial<ShiftEndSettings>;
   };
 };
 
@@ -158,6 +176,8 @@ const SETTING_LABELS: Record<string, string> = {
   shift_reminder_settings: "Reminders",
   capabilities: "Permissions",
   menu_permissions: "Menu access",
+  gender_balance: "Gender mix on the rota",
+  shift_end_settings: "How shifts end",
   logo: "Logo",
 };
 
@@ -288,6 +308,8 @@ export function HospitalSetupWizard({
   const [deadlines, setDeadlines] = useState<Record<string, string>>({});
   const [jobs, setJobs] = useState<Record<string, boolean | undefined>>({});
   const [reminders, setReminders] = useState({ missed: "", upcoming: "" });
+  const [genderBalance, setGenderBalance] = useState<GenderBalance>(GENDER_BALANCE_OFF);
+  const [shiftEnd, setShiftEnd] = useState<ShiftEndDraft>(() => shiftEndDraft(SHIFT_END_DEFAULTS));
   // Administrators always keep every permission and page; the grids set other roles.
   const [capabilities, setCapabilities] = useState<Record<string, string[]>>({});
   const [menu, setMenu] = useState<Record<string, string[]>>({});
@@ -343,6 +365,8 @@ export function HospitalSetupWizard({
         ]),
       ),
     );
+    setGenderBalance(normalizeGenderBalance(s.gender_balance));
+    setShiftEnd(shiftEndDraft(normalizeShiftEndSettings(s.shift_end_settings)));
     setReminders({
       missed: text(s.shift_reminder_settings?.missed_shift_hours),
       upcoming: text(s.shift_reminder_settings?.upcoming_shift_minutes),
@@ -676,6 +700,8 @@ export function HospitalSetupWizard({
     if (index === 5) {
       if (!inRange(reminders.missed, 1, 24)) errors.push("Missed-shift alert: 1–24 hours");
       if (!inRange(reminders.upcoming, 1, 120)) errors.push("Shift-start reminder: 1–120 minutes");
+      if (!shiftEndFromDraft(shiftEnd))
+        errors.push("Shift end: grace 0–120 minutes, close forgotten shifts after 1–24 hours");
     }
     if (index === 6) {
       if (!roles.length) errors.push("Choose at least one role besides Administrator");
@@ -726,11 +752,13 @@ export function HospitalSetupWizard({
       rota: {
         deadlines: Object.fromEntries(DEADLINES.map((d) => [d.key, whole(deadlines[d.key])])),
         jobs_paused: Object.fromEntries(JOBS.map((j) => [j.key, !jobs[j.key]])),
+        gender_balance: genderBalance,
       },
       reminders: {
         missed_shift_hours: whole(reminders.missed),
         upcoming_shift_minutes: whole(reminders.upcoming),
       },
+      shift_end: shiftEndFromDraft(shiftEnd) ?? undefined,
       permissions: {
         capabilities: DEFAULT_CAPABILITIES.map((c) => ({
           key: c.key,
@@ -1223,6 +1251,7 @@ export function HospitalSetupWizard({
               </div>
             ))}
           </fieldset>
+          <GenderBalanceFields value={genderBalance} onChange={setGenderBalance} />
         </div>
       )}
 
@@ -1242,6 +1271,9 @@ export function HospitalSetupWizard({
             max={120}
             onChange={(v) => setReminders({ ...reminders, upcoming: v })}
           />
+          <div className="sm:col-span-2">
+            <ShiftEndFields value={shiftEnd} onChange={setShiftEnd} idPrefix="setup-shift-end" />
+          </div>
         </div>
       )}
 
@@ -1440,8 +1472,24 @@ export function HospitalSetupWizard({
               ).join("; "),
             ],
             [
+              "Gender mix",
+              genderBalance.enabled
+                ? `on: ${
+                    GENDER_BALANCE_PARTS.filter((p) => genderBalance[p.key])
+                      .map((p) => p.label.toLowerCase())
+                      .join("; ") || "no parts chosen"
+                  }`
+                : "off",
+            ],
+            [
               "Reminders",
               `missed after ${reminders.missed} h, start reminder ${reminders.upcoming} min`,
+            ],
+            [
+              "Shift end",
+              shiftEnd.mode === "manual"
+                ? `manual clock-out; late after ${shiftEnd.grace} min; forgotten shifts closed after ${shiftEnd.forgotten} h`
+                : "automatic at the scheduled end",
             ],
             [
               "Permissions",

@@ -8,6 +8,8 @@ const {
   configuredStart,
   updateConfiguredAttendance,
 } = require("../lib/configured-attendance");
+const { clockOutReview, getShiftEndSettings } = require("../lib/shift-end-settings");
+const { notifyOvertimePending } = require("../lib/overtime-notifications");
 const wrap = (fn) => (req, res, next) =>
   fn(req, res, next).catch((error) =>
     error instanceof AttendanceError
@@ -268,6 +270,91 @@ router.post(
   }),
 );
 
+// Late clock-outs, overtime and shifts nobody clocked out of, for Reports.
+router.get(
+  "/clock-outs",
+  requireCapability("view_reports", [
+    "admin",
+    "cno",
+    "chief_matron",
+    "head_nurse",
+    "hr_admin",
+    "service_support",
+  ]),
+  wrap(async (req, res) => {
+    const conditions = [
+      `(sl.overtime_status IS NOT NULL OR sl.late_clock_out_reason IS NOT NULL
+        OR sl.end_method = 'not_clocked_out')`,
+    ];
+    const params = [];
+    const DATE = /^\d{4}-\d{2}-\d{2}$/;
+    if (DATE.test(req.query.from ?? "")) {
+      params.push(req.query.from);
+      conditions.push(`sl.shift_date >= $${params.length}`);
+    }
+    if (DATE.test(req.query.to ?? "")) {
+      params.push(req.query.to);
+      conditions.push(`sl.shift_date <= $${params.length}`);
+    }
+    const { rows } = await pool.query(
+      `SELECT sl.id, sl.nurse_id, sl.shift_date::text AS shift_date, sl.shift_type,
+              sl.scheduling_definition->>'name' AS shift_name,
+              sl.started_at, sl.expected_end_at, sl.ended_at, sl.actual_ended_at,
+              sl.hours_logged, sl.end_method, sl.late_clock_out_reason,
+              sl.overtime_minutes, sl.overtime_status, sl.overtime_approved_minutes,
+              sl.overtime_reviewed_at, sl.overtime_review_note,
+              rp.full_name AS overtime_reviewed_by_name,
+              n.name AS nurse_name, n.facility, n.ward, n.role
+       FROM shift_logs sl
+       JOIN nurses n ON n.id = sl.nurse_id
+       LEFT JOIN profiles rp ON rp.id = sl.overtime_reviewed_by
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY sl.shift_date DESC, sl.actual_ended_at DESC NULLS LAST`,
+      params,
+    );
+    res.json(rows);
+  }),
+);
+
+// Approve (all or part of) or reject a shift's overtime.
+router.patch(
+  "/:id/overtime",
+  requireCapability("approve_overtime", ["admin", "cno", "chief_matron"]),
+  wrap(async (req, res) => {
+    const { decision, approved_minutes, note } = req.body ?? {};
+    if (decision !== "approved" && decision !== "rejected")
+      return res.status(400).json({ error: "Choose approve or reject" });
+    const cleanNote = typeof note === "string" ? note.trim().slice(0, 500) : "";
+    const {
+      rows: [log],
+    } = await pool.query("SELECT overtime_minutes FROM shift_logs WHERE id = $1", [req.params.id]);
+    if (!log?.overtime_minutes)
+      return res.status(404).json({ error: "No overtime recorded for this shift" });
+    let minutes = null;
+    if (decision === "approved") {
+      minutes = approved_minutes == null ? log.overtime_minutes : Number(approved_minutes);
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > log.overtime_minutes)
+        return res.status(400).json({
+          error: `Approved overtime must be 1 to ${log.overtime_minutes} minutes`,
+        });
+    } else if (!cleanNote) {
+      return res.status(400).json({ error: "Give a reason for rejecting the overtime" });
+    }
+    const {
+      rows: [saved],
+    } = await pool.query(
+      `UPDATE shift_logs
+       SET overtime_status = $2, overtime_approved_minutes = $3, overtime_review_note = $4,
+           overtime_reviewed_by = $5, overtime_reviewed_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [req.params.id, decision, minutes, cleanNote || null, req.user.userId],
+    );
+    res.json(saved);
+  }),
+);
+
+const roundHours = (ms) => Math.round((ms / 3600000) * 100) / 100;
+
 router.patch(
   "/:id",
   wrap(async (req, res) => {
@@ -278,6 +365,99 @@ router.patch(
     const userRoles = req.user?.roles || [];
     const isAdmin = userRoles.some((r) => ["admin", "cno"].includes(r));
 
+    // A clock-out: record the real time, and in manual mode check it against
+    // the scheduled end (late reason, overtime). The credited hours still stop
+    // at the scheduled end; time past it is overtime, reviewed separately.
+    const {
+      rows: [before],
+    } = await pool.query(
+      `SELECT sl.*, n.profile_id AS nurse_profile_id FROM shift_logs sl
+       JOIN nurses n ON n.id = sl.nurse_id
+       WHERE sl.id = $1 AND ($3::boolean OR sl.nurse_id = COALESCE(
+         (SELECT id FROM nurses WHERE profile_id = $2 LIMIT 1),
+         (SELECT id FROM nurses WHERE LOWER(name) = LOWER((SELECT full_name FROM profiles WHERE id = $2)) LIMIT 1)
+       ))`,
+      [req.params.id, req.user.userId, isAdmin],
+    );
+    if (!before) return res.status(404).json({ error: "Shift log not found or access denied" });
+    const clockOut =
+      req.body.ended_at != null && !before.ended_at && !before.is_missed && !before.is_leave
+        ? await (async () => {
+            const settings = await getShiftEndSettings(pool);
+            const actualMs = isAdmin ? Date.parse(req.body.ended_at) : Date.now();
+            if (!Number.isFinite(actualMs)) return { error: "Provide a valid shift end time" };
+            const endMs = Date.parse(before.expected_end_at);
+            const byManager = isAdmin && before.nurse_profile_id !== req.user.userId;
+            if (settings.mode === "auto") {
+              // Automatic mode: the shift ends at its scheduled end at the latest.
+              return {
+                actualMs: Math.min(actualMs, endMs),
+                method: actualMs >= endMs ? "auto" : byManager ? "manager" : "nurse",
+                review: { overtimeMinutes: 0, late: false },
+                reason: null,
+              };
+            }
+            const review = clockOutReview(before.expected_end_at, actualMs, settings);
+            const reason =
+              typeof req.body.late_clock_out_reason === "string"
+                ? req.body.late_clock_out_reason.trim().slice(0, 500)
+                : "";
+            if (review.late && !reason && !byManager)
+              return {
+                error: "Give a reason for clocking out after the scheduled end",
+                code: "late_clock_out_reason_required",
+                overtime_minutes: review.overtimeMinutes,
+              };
+            return {
+              actualMs,
+              method: byManager ? "manager" : "nurse",
+              review,
+              reason: review.late ? reason || "Ended by a manager" : null,
+            };
+          })()
+        : null;
+    if (clockOut?.error) {
+      const { error, ...extra } = clockOut;
+      return res.status(400).json({ error, ...extra });
+    }
+    if (clockOut && !before.scheduling_definition) {
+      const startMs = Date.parse(before.started_at);
+      const creditedEnd = Math.max(
+        startMs,
+        Math.min(clockOut.actualMs, Date.parse(before.expected_end_at)),
+      );
+      req.body.ended_at = new Date(creditedEnd).toISOString();
+      req.body.hours_logged = roundHours(creditedEnd - startMs);
+      for (const field of ["ended_at", "hours_logged"])
+        if (!fields.includes(field)) fields.push(field);
+    }
+    const recordClockOut = async (row) => {
+      if (!clockOut) return row;
+      const overtime = clockOut.review.overtimeMinutes || null;
+      const {
+        rows: [saved],
+      } = await pool.query(
+        `UPDATE shift_logs SET actual_ended_at = $2, end_method = $3, late_clock_out_reason = $4,
+           overtime_minutes = $5, overtime_status = $6
+         WHERE id = $1 RETURNING *`,
+        [
+          req.params.id,
+          new Date(clockOut.actualMs).toISOString(),
+          clockOut.method,
+          clockOut.reason,
+          overtime,
+          overtime ? "pending" : null,
+        ],
+      );
+      // A nurse's own late clock-out with a reason: email the reviewers. Not
+      // awaited, so the clock-out responds at once and a mail failure never affects it.
+      if (overtime && clockOut.method === "nurse")
+        notifyOvertimePending(pool, req.params.id).catch((err) =>
+          console.error("[shift-logs] overtime email failed:", err.message),
+        );
+      return { ...row, ...saved };
+    };
+
     const sets = fields.map((f, i) => `${f} = $${i + 1}`);
     const configured = await updateConfiguredAttendance(
       pool,
@@ -286,7 +466,7 @@ router.patch(
       isAdmin,
       req.body,
     );
-    if (configured) return res.json(configured);
+    if (configured) return res.json(await recordClockOut(configured));
     const values = fields.map((f) => req.body[f]);
     values.push(req.params.id);
 
@@ -309,7 +489,7 @@ router.patch(
 
     const { rows } = await pool.query(query, values);
     if (!rows[0]) return res.status(404).json({ error: "Shift log not found or access denied" });
-    res.json(rows[0]);
+    res.json(await recordClockOut(rows[0]));
   }),
 );
 

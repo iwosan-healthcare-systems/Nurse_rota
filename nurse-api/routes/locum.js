@@ -5,6 +5,7 @@ const router = require("express").Router();
 const pool = require("../db");
 const { requireCapability } = require("../middleware/capability");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { activeApprovers } = require("../lib/approver-recipients");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
 function fmtShiftDate(d) {
@@ -15,35 +16,53 @@ function fmtShiftDate(d) {
   });
 }
 
-async function activeProfilesWithRole(role) {
-  const { rows } = await pool.query(
-    `SELECT DISTINCT p.id, p.email FROM profiles p
-       JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1
-      WHERE p.is_active = true`,
-    [role],
-  );
-  return rows;
-}
-
 async function profileEmail(userId) {
   if (!userId) return null;
   const { rows } = await pool.query("SELECT email FROM profiles WHERE id = $1", [userId]);
   return rows[0]?.email ?? null;
 }
 
-// Resolves a nurses.id to their login profile email — same COALESCE chain
-// (profile_id link, then name match) used throughout the jobs/routes that
-// need to email a specific nurse.
+// Resolves a nurses.id to an email: their login profile (profile_id link,
+// then name match, as used throughout the jobs/routes), falling back to the
+// email on the staff record so staff without a linked login still hear.
 async function nurseEmail(nurseId) {
   if (!nurseId) return null;
   const { rows } = await pool.query(
     `SELECT COALESCE(
-       (SELECT p.email FROM nurses n JOIN profiles p ON p.id = n.profile_id WHERE n.id = $1),
-       (SELECT p.email FROM nurses n JOIN profiles p ON LOWER(p.full_name) = LOWER(n.name) WHERE n.id = $1 LIMIT 1)
+       (SELECT NULLIF(p.email, '') FROM nurses n JOIN profiles p ON p.id = n.profile_id WHERE n.id = $1),
+       (SELECT NULLIF(p.email, '') FROM nurses n JOIN profiles p ON LOWER(p.full_name) = LOWER(n.name) WHERE n.id = $1 AND p.email <> '' LIMIT 1),
+       (SELECT NULLIF(n.email, '') FROM nurses n WHERE n.id = $1)
      ) AS email`,
     [nurseId],
   );
   return rows[0]?.email ?? null;
+}
+
+const escapeHtml = (value) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+  );
+
+// Who hears that a nurse accepted a locum shift: whoever requested it and the
+// active chief matron(s) at the request's facility.
+async function locumMatronEmails(request) {
+  const { rows } = await pool.query(
+    `SELECT DISTINCT p.email FROM profiles p
+     WHERE p.is_active = true AND p.email IS NOT NULL AND p.email <> ''
+       AND (
+         p.id = $1
+         OR EXISTS (
+           SELECT 1 FROM user_roles ur WHERE ur.user_id = p.id AND ur.role::text = 'chief_matron'
+             AND EXISTS (
+               SELECT 1 FROM nurses n WHERE n.facility = $2
+                 AND (n.profile_id = p.id OR (n.profile_id IS NULL AND LOWER(n.name) = LOWER(p.full_name)))
+             )
+         )
+       )`,
+    [request.requested_by ?? null, request.facility ?? null],
+  );
+  return rows.map((r) => r.email);
 }
 
 // ── Locum Requests ────────────────────────────────────────────
@@ -171,7 +190,7 @@ router.post(
     res.status(201).json(created);
 
     (async () => {
-      const cnoProfiles = await activeProfilesWithRole("cno");
+      const cnoProfiles = await activeApprovers(pool, "approve_locum", ["admin", "cno"]);
       for (const { email } of cnoProfiles) {
         sendMail({
           to: email,
@@ -311,27 +330,45 @@ router.post(
     }
     res.json(updated);
 
-    if (updated?.status === "filled" && !updated.already_claimed) {
+    // Every acceptance: email the requesting matron and the facility's chief
+    // matron(s). When the last place is filled, the reviewing CNO hears too,
+    // and nurses whose invites are now moot are told.
+    if (
+      updated &&
+      !updated.already_claimed &&
+      (updated.status === "filled" || updated.status === "invites_sent")
+    ) {
       (async () => {
-        const recipientIds = new Set();
-        if (updated.requested_by) recipientIds.add(updated.requested_by);
-        if (updated.reviewed_by) recipientIds.add(updated.reviewed_by);
-        if (recipientIds.size) {
-          const { rows: recipients } = await pool.query(
-            "SELECT email FROM profiles WHERE id = ANY($1)",
-            [[...recipientIds]],
-          );
-          for (const { email } of recipients) {
-            sendMail({
-              to: email,
-              subject: `Locum shift filled — ${updated.ward}`,
-              title: "Locum shift filled",
-              bodyHtml: `<p><strong>${nurseName}</strong> accepted the ${updated.shift_name ?? updated.shift} locum shift for <strong>${updated.ward}</strong> on ${fmtShiftDate(updated.shift_date)}.</p>`,
-              ctaText: "Open Bank Shift (Locum)",
-              ctaUrl: portalUrl("/locum"),
-            }).catch(() => {});
-          }
+        const filled = updated.status === "filled";
+        const {
+          rows: [{ accepted }],
+        } = await pool.query(
+          "SELECT COUNT(*)::int AS accepted FROM locum_invites WHERE locum_request_id = $1 AND status = 'accepted'",
+          [req.params.id],
+        );
+        const needed = Number(updated.nurses_needed) || 1;
+        const recipients = new Set(await locumMatronEmails(updated));
+        if (filled && updated.reviewed_by) {
+          const reviewer = await profileEmail(updated.reviewed_by);
+          if (reviewer) recipients.add(reviewer);
         }
+        const shift = escapeHtml(updated.shift_name ?? updated.shift);
+        const ward = escapeHtml(updated.ward);
+        const progress =
+          needed > 1
+            ? ` ${filled ? "All" : accepted} of ${needed} places ${filled ? "are now" : "are"} filled${filled ? "." : `; ${needed - accepted} still open.`}`
+            : "";
+        for (const email of recipients) {
+          sendMail({
+            to: email,
+            subject: `${filled ? "Locum shift filled" : "Locum shift accepted"} — ${updated.ward}, ${fmtShiftDate(updated.shift_date)}`,
+            title: filled ? "Locum shift filled" : "Locum shift accepted",
+            bodyHtml: `<p><strong>${escapeHtml(nurseName)}</strong> accepted the ${shift} locum shift for <strong>${ward}</strong>${updated.facility ? ` · ${escapeHtml(updated.facility)}` : ""} on ${fmtShiftDate(updated.shift_date)}.${progress}</p>`,
+            ctaText: "Open Bank Shift (Locum)",
+            ctaUrl: portalUrl("/locum"),
+          }).catch(() => {});
+        }
+        if (!filled) return;
 
         // Other nurses whose invite for this request is now moot.
         const { rows: others } = await pool.query(
@@ -462,20 +499,39 @@ router.post(
           [requestIds],
         );
         const reqById = new Map(reqRows.map((r) => [r.id, r]));
+        let emailed = 0;
+        const noEmail = [];
         for (const invite of results) {
           const lr = reqById.get(invite.locum_request_id);
           if (!lr) continue;
           const email = await nurseEmail(invite.nurse_id);
-          if (!email) continue;
+          if (!email) {
+            noEmail.push(invite.nurse_name ?? invite.nurse_id);
+            continue;
+          }
+          const needed = Number(lr.nurses_needed) || 1;
           sendMail({
             to: email,
-            subject: `Locum shift invite — ${lr.ward}`,
+            subject: `Locum shift invite — ${lr.ward}, ${fmtShiftDate(lr.shift_date)}`,
             title: "You've been invited to a locum shift",
-            bodyHtml: `<p>You've been invited to cover a ${lr.shift_name ?? lr.shift} locum shift for <strong>${lr.ward}</strong> · ${lr.facility} on ${fmtShiftDate(lr.shift_date)}.</p>`,
+            bodyHtml:
+              `<p>Hi ${escapeHtml(invite.nurse_name ?? "there")},</p>` +
+              `<p>You're off duty on ${fmtShiftDate(lr.shift_date)} and have been invited to cover a ` +
+              `<strong>${escapeHtml(lr.shift_name ?? lr.shift)}</strong> locum shift for <strong>${escapeHtml(lr.ward)}</strong>` +
+              `${lr.facility ? ` · ${escapeHtml(lr.facility)}` : ""}.</p>` +
+              `<p>${needed > 1 ? `${needed} nurses are needed; places` : "The shift"} go${needed > 1 ? "" : "es"} to whoever accepts first. ` +
+              `Open the Bank Shift (Locum) page to accept or decline.</p>`,
             ctaText: "Respond to Invite",
             ctaUrl: portalUrl("/locum"),
           }).catch(() => {});
+          emailed++;
         }
+        await pool
+          .query(`INSERT INTO audit_logs (actor_name, action, target) VALUES ('system', $1, $2)`, [
+            "Locum invite emails sent",
+            `${emailed} emailed${noEmail.length ? `; no email address for ${noEmail.join(", ")}` : ""}`,
+          ])
+          .catch(() => {});
       })().catch(() => {});
     } catch (err) {
       await client.query("ROLLBACK");

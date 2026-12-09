@@ -1,5 +1,6 @@
 const pool = require("../db");
 const { periodShiftReadiness } = require("./period-shift-readiness");
+const { getShiftEndSettings } = require("./shift-end-settings");
 
 async function closeCompletedPeriod() {
   const client = await pool.connect();
@@ -14,7 +15,12 @@ async function closeCompletedPeriod() {
       await client.query("ROLLBACK");
       return empty;
     }
-    const { rows: periodRows } = await client.query(`
+    // Manual clock-out: open shifts stay open for staff to clock out until the
+    // system closes forgotten ones, so wait that long before closing a period.
+    const shiftEnd = await getShiftEndSettings(client);
+    const openHours = shiftEnd.mode === "manual" ? shiftEnd.close_forgotten_after_hours : 0;
+    const { rows: periodRows } = await client.query(
+      `
       WITH published AS (
         SELECT DISTINCT shift_date::date AS d
         FROM shift_assignments WHERE status = 'published'
@@ -34,7 +40,8 @@ async function closeCompletedPeriod() {
           SELECT 1 FROM shift_logs sl
           WHERE sl.shift_date BETWEEN periods.period_start AND periods.period_end
             AND sl.ended_at IS NULL
-            AND (sl.expected_end_at IS NULL OR sl.expected_end_at > NOW())
+            AND (sl.expected_end_at IS NULL
+                 OR sl.expected_end_at + make_interval(hours => $1) > NOW())
         )
         AND NOT EXISTS (
           SELECT 1 FROM nurse_period_hours nph
@@ -43,7 +50,9 @@ async function closeCompletedPeriod() {
         )
       ORDER BY periods.period_end ASC
       LIMIT 1
-    `);
+    `,
+      [openHours],
+    );
     if (!periodRows[0]) {
       await client.query("COMMIT");
       return empty;
@@ -65,12 +74,13 @@ async function closeCompletedPeriod() {
     await client.query(
       `UPDATE shift_logs
        SET ended_at = expected_end_at,
+           end_method = $3,
            hours_logged = CASE WHEN scheduling_definition IS NOT NULL THEN configured_attendance_hours(scheduling_definition,started_at,expected_end_at) ELSE GREATEST(0, ROUND(
              EXTRACT(EPOCH FROM (expected_end_at - started_at)) / 3600 * 100
            ) / 100) END
        WHERE shift_date BETWEEN $1::date AND $2::date
          AND ended_at IS NULL AND expected_end_at <= NOW()`,
-      [period_start, period_end],
+      [period_start, period_end, openHours ? "not_clocked_out" : "auto"],
     );
     await client.query(
       `UPDATE shift_logs SET period_start = $1::date

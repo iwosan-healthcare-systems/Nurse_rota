@@ -12,6 +12,11 @@ const {
 } = require("../lib/target-hours");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
+// Gender is optional ("male", "female" or not recorded); anything else is rejected.
+const GENDERS = ["male", "female"];
+const genderOf = (value) => (value === undefined || value === null || value === "" ? null : value);
+const badGender = (value) => genderOf(value) !== null && !GENDERS.includes(value);
+
 const ROLE_GROUP_LABELS = {
   matron: "Matron",
   head: "Coverage Nurse",
@@ -153,12 +158,13 @@ router.post(
   "/",
   requireCapability("manage_staff", ["admin", "hr_admin"]),
   wrap(async (req, res) => {
-    const { name, email, role, facility, ward, employee_id } = req.body;
+    const { name, email, role, facility, ward, employee_id, gender } = req.body;
     if (!name) return res.status(400).json({ error: "Name is required" });
+    if (badGender(gender)) return res.status(400).json({ error: "Gender must be male or female" });
 
     const { rows } = await pool.query(
-      `INSERT INTO nurses (name, email, role, facility, ward, employee_id)
-     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      `INSERT INTO nurses (name, email, role, facility, ward, employee_id, gender)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
       [
         name,
         email || null,
@@ -166,6 +172,7 @@ router.post(
         facility || null,
         wardForRole(role || "nurse", ward),
         employee_id || null,
+        genderOf(gender),
       ],
     );
     res.status(201).json(rows[0]);
@@ -180,6 +187,8 @@ router.post(
   wrap(async (req, res) => {
     const nurses = Array.isArray(req.body) ? req.body : [req.body];
     if (!nurses.length) return res.status(400).json({ error: "Array of nurses required" });
+    if (nurses.some((n) => badGender(n?.gender)))
+      return res.status(400).json({ error: "Gender must be male or female" });
 
     const client = await pool.connect();
     try {
@@ -188,8 +197,8 @@ router.post(
       for (const n of nurses) {
         if (!n.name) continue;
         const { rows } = await client.query(
-          `INSERT INTO nurses (name, email, role, facility, ward, employee_id)
-         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+          `INSERT INTO nurses (name, email, role, facility, ward, employee_id, gender)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
           [
             n.name,
             n.email || null,
@@ -197,6 +206,7 @@ router.post(
             n.facility || null,
             wardForRole(n.role || "nurse", n.ward),
             n.employee_id || null,
+            genderOf(n.gender),
           ],
         );
         results.push(rows[0]);
@@ -280,6 +290,7 @@ router.patch(
           "facility",
           "ward",
           "employee_id",
+          "gender",
           "hours_this_month",
           "target_hours",
           "certifications",
@@ -291,6 +302,12 @@ router.patch(
     // historical data or direct-DB edits can't leave stale wards.
     if (req.body.role && NO_WARD_ROLE.test(req.body.role)) {
       req.body.ward = null;
+    }
+
+    if ("gender" in req.body) {
+      if (badGender(req.body.gender))
+        return res.status(400).json({ error: "Gender must be male or female" });
+      req.body.gender = genderOf(req.body.gender);
     }
 
     const allFields = Object.keys(req.body).filter((k) => allowed.includes(k));

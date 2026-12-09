@@ -6,19 +6,10 @@ const pool = require("../db");
 const { forEachHospital } = require("../lib/tenant-context");
 const { getWindowForPeriod } = require("../lib/rota-period-dates");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { activeApprovers } = require("../lib/approver-recipients");
 
 // Distinct from every other job's lock key — see jobs/auto-end-shifts.js for why.
 const AUTO_ROTA_EDIT_APPROVAL_REMINDER_LOCK_KEY = 729322;
-
-async function activeProfilesWithRole(role) {
-  const { rows } = await pool.query(
-    `SELECT DISTINCT p.id, p.email FROM profiles p
-       JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1
-      WHERE p.is_active = true`,
-    [role],
-  );
-  return rows;
-}
 
 function addDays(dateStr, n) {
   const d = new Date(dateStr + "T00:00:00Z");
@@ -59,7 +50,7 @@ async function runSendRotaEditApprovalReminders() {
 
     let sentCount = 0;
     if (pending.length) {
-      const hrProfiles = await activeProfilesWithRole("cno");
+      const hrProfiles = await activeApprovers(pool, "grant_rota_edit_access", ["admin", "cno"]);
       for (const r of pending) {
         const window = await getWindowForPeriod(r.period_start);
         if (window.editIsClosed) continue; // already past deadline — auto-submit job handles this

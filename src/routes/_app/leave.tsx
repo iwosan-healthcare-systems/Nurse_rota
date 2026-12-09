@@ -228,6 +228,7 @@ async function refreshLeavePageData(
 
 function LeavePage() {
   const {
+    approverName,
     user,
     nurseId,
     canApproveLeave,
@@ -289,7 +290,8 @@ function LeavePage() {
     const isMatronLeave = row.nurse_role === "chief_matron";
     return {
       canApprove: isMatronLeave ? canApproveMatronLeave : canApproveLeave,
-      blockedLabel: isMatronLeave ? "CNO approval required" : "Chief Matron approval required",
+      // Named after whoever holds that approval at this hospital (e.g. "CNO").
+      blockedLabel: `${approverName(isMatronLeave ? "approve_matron_leave" : "approve_leave")} approval required`,
     };
   }
 
@@ -430,9 +432,9 @@ function LeavePage() {
           // PATCH transaction below — no need to PATCH each assignment individually here.
 
           const existingLogs = await api
-            .get<
-              { shift_date: string }[]
-            >(`/shift-logs?nurse_id=${l.nurse_id}&from=${l.from_date}&to=${l.to_date}`)
+            .get<{ shift_date: string }[]>(
+              `/shift-logs?nurse_id=${l.nurse_id}&from=${l.from_date}&to=${l.to_date}`,
+            )
             .catch(() => []);
           const alreadyLogged = new Set(existingLogs.map((e) => e.shift_date.slice(0, 10)));
           const today = todayYmd();
@@ -1873,9 +1875,9 @@ function NewLeaveModal({ onClose }: { onClose: () => void }) {
     enabled: datesReady && !!targetNurseId,
     queryFn: () =>
       api
-        .get<
-          { id: string }[]
-        >(`/shift-assignments?nurse_id=${targetNurseId}&status=published&from=${from}&to=${to}&limit=1`)
+        .get<{ id: string }[]>(
+          `/shift-assignments?nurse_id=${targetNurseId}&status=published&from=${from}&to=${to}&limit=1`,
+        )
         .then((arr) => arr.length > 0),
   });
 
@@ -1885,9 +1887,9 @@ function NewLeaveModal({ onClose }: { onClose: () => void }) {
     enabled: datesReady && !!targetNurseId,
     queryFn: () =>
       api
-        .get<
-          { id: string }[]
-        >(`/shift-assignments?nurse_id=${targetNurseId}&status_in=submitted,cno_approved&from=${from}&to=${to}&limit=1`)
+        .get<{ id: string }[]>(
+          `/shift-assignments?nurse_id=${targetNurseId}&status_in=submitted,cno_approved&from=${from}&to=${to}&limit=1`,
+        )
         .then((arr) => arr.length > 0),
   });
 
@@ -2376,7 +2378,7 @@ function roleCategory(role: string | null | undefined): string {
 
 function ShiftSwitchModal({ onClose }: { onClose: () => void }) {
   const SWITCH_FACILITIES = useHospitalFacilities();
-  const { user, fullName, nurseFacility, isAdmin } = useAuth();
+  const { user, fullName, nurseFacility, isAdmin, approverName } = useAuth();
   const qc = useQueryClient();
 
   // Admin sees all facilities; all other roles are locked to their own.
@@ -2732,10 +2734,11 @@ function ShiftSwitchModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="Request shift switch" onClose={onClose}>
       <p className="text-xs text-muted-foreground mb-4">
-        Switches are applied to the <strong>published rota</strong> only after CNO approval.
-        Requests must be submitted at least <strong>{switchMinNoticeHours} hour(s)</strong> before
-        the shift — except to cover an approved <strong>Sick</strong> or <strong>Emergency</strong>{" "}
-        Leave, which can be requested up to the shift itself.
+        Switches are applied to the <strong>published rota</strong> only after{" "}
+        {approverName("approve_shift_switch")} approval. Requests must be submitted at least{" "}
+        <strong>{switchMinNoticeHours} hour(s)</strong> before the shift — except to cover an
+        approved <strong>Sick</strong> or <strong>Emergency</strong> Leave, which can be requested
+        up to the shift itself.
       </p>
       <form onSubmit={submit} className="space-y-4">
         {/* Exchange mode */}

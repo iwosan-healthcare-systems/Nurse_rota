@@ -4,6 +4,7 @@ const { requireCapability } = require("../middleware/capability");
 const { getWindowForPeriod } = require("../lib/rota-period-dates");
 const { wasRevertedToDraft, resolveUnitNurseIds } = require("../lib/force-submit-rota");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { activeApprovers } = require("../lib/approver-recipients");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
 async function notify(userId, notifKey) {
@@ -16,23 +17,6 @@ async function notify(userId, notifKey) {
       [userId, notifKey],
     )
     .catch(() => {});
-}
-
-// Resolves every active profile with a given role — used both for the
-// in-app bell (notifyRole) and for emailing the same group.
-async function activeProfilesWithRole(role) {
-  const { rows } = await pool.query(
-    `SELECT DISTINCT p.id, p.email FROM profiles p
-       JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1
-      WHERE p.is_active = true`,
-    [role],
-  );
-  return rows;
-}
-
-async function notifyRole(role, notifKey) {
-  const rows = await activeProfilesWithRole(role);
-  for (const { id } of rows) await notify(id, notifKey);
 }
 
 async function profileEmail(userId) {
@@ -226,8 +210,9 @@ router.post(
         ],
       );
       const created = rows[0];
-      await notifyRole("cno", `rota_edit_pending_${created.id}`);
-      const hrProfiles = await activeProfilesWithRole("cno");
+      // Whoever grants edit access (the CNO by default) gets the bell and email.
+      const hrProfiles = await activeApprovers(pool, "grant_rota_edit_access", ["admin", "cno"]);
+      for (const { id } of hrProfiles) await notify(id, `rota_edit_pending_${created.id}`);
       for (const { email } of hrProfiles) {
         sendMail({
           to: email,

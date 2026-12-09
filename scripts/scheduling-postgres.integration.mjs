@@ -191,6 +191,8 @@ async function scenarios(t) {
       "../lib/configured-scheduler": require("./lib/configured-scheduler"),
     });
     const express = require("express");
+    const overtimeNotified = [];
+    const locumMail = [];
     const app = express();
     app.use(express.json());
     app.use((req, res, next) => {
@@ -208,6 +210,12 @@ async function scenarios(t) {
         "../middleware/capability": capability,
         "../lib/period-start": { periodStartForShiftDate: async (date) => date },
         "../lib/configured-attendance": require("./lib/configured-attendance"),
+        "../lib/shift-end-settings": require("./lib/shift-end-settings"),
+        "../lib/overtime-notifications": {
+          notifyOvertimePending: async (db, id) => {
+            overtimeNotified.push(id);
+          },
+        },
       }),
     );
     app.use(
@@ -227,6 +235,7 @@ async function scenarios(t) {
         "../lib/configured-assignment-edit": require("./lib/configured-assignment-edit"),
         "../lib/configured-assignment-swap": require("./lib/configured-assignment-swap"),
         "../lib/configured-assignment-batch": require("./lib/configured-assignment-batch"),
+        "../lib/approver-recipients": require("./lib/approver-recipients"),
       }),
     );
     app.use(
@@ -237,7 +246,13 @@ async function scenarios(t) {
         "../lib/claim-locum": require("./lib/claim-locum"),
         "../lib/locum-shift-options": require("./lib/locum-shift-options"),
         "../lib/ward-assessment": require("./lib/ward-assessment"),
-        "../lib/mailer": { sendMail: async () => {}, portalUrl: () => "" },
+        "../lib/approver-recipients": require("./lib/approver-recipients"),
+        "../lib/mailer": {
+          sendMail: async (message) => {
+            locumMail.push(message);
+          },
+          portalUrl: () => "",
+        },
       }),
     );
     app.use((error, req, res, next) => res.status(500).json({ error: error.message }));
@@ -1212,6 +1227,256 @@ async function scenarios(t) {
         );
       },
     );
+    await t.test(
+      "manual clock-out asks why when late and sends the overtime for review",
+      async () => {
+        const logsBase = base.slice(0, base.indexOf("/api/")) + "/api/shift-logs";
+        const {
+          rows: [nurse],
+        } = await pool.query("SELECT id FROM nurses WHERE profile_id=$1", [reader]);
+        const now = Date.now();
+        const open = async (endMinutesAgo) =>
+          (
+            await pool.query(
+              `INSERT INTO shift_logs(nurse_id,shift_date,shift_type,started_at,expected_end_at,period_start)
+               VALUES ($1,$2::date,'M',$3,$4,$2::date) RETURNING *`,
+              [
+                nurse.id,
+                `2001-02-${String(endMinutesAgo % 28 || 28).padStart(2, "0")}`,
+                new Date(now - (endMinutesAgo + 540) * 60000).toISOString(),
+                new Date(now - endMinutesAgo * 60000).toISOString(),
+              ],
+            )
+          ).rows[0];
+        const clockOut = (id, body = {}, user = reader) =>
+          fetch(`${logsBase}/${id}`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json", "x-test-user": user },
+            body: JSON.stringify({
+              ended_at: new Date().toISOString(),
+              hours_logged: 99,
+              ...body,
+            }),
+          });
+        const setMode = (value) =>
+          pool.query(
+            `INSERT INTO portal_settings (key, value) VALUES ('shift_end_settings', $1)
+             ON CONFLICT (hospital_id, key) DO UPDATE SET value = EXCLUDED.value`,
+            [JSON.stringify(value)],
+          );
+        try {
+          await setMode({ mode: "manual", late_grace_minutes: 15, close_forgotten_after_hours: 6 });
+          const log = await open(40);
+          const missing = await clockOut(log.id);
+          const missingBody = await missing.json();
+          assert.equal(missing.status, 400);
+          assert.equal(missingBody.code, "late_clock_out_reason_required");
+          assert.equal(missingBody.overtime_minutes, 40);
+          assert.equal(
+            (await pool.query("SELECT ended_at FROM shift_logs WHERE id=$1", [log.id])).rows[0]
+              .ended_at,
+            null,
+          );
+          const done = await clockOut(log.id, { late_clock_out_reason: "  Emergency admission  " });
+          const saved = await done.json();
+          assert.equal(done.status, 200, JSON.stringify(saved));
+          // Credited to the scheduled end; the rest is overtime awaiting review.
+          assert.equal(Date.parse(saved.ended_at), Date.parse(log.expected_end_at));
+          assert.equal(Number(saved.hours_logged), 9);
+          assert.ok(Date.parse(saved.actual_ended_at) >= now - 1000);
+          assert.equal(saved.end_method, "nurse");
+          assert.equal(saved.late_clock_out_reason, "Emergency admission");
+          assert.equal(saved.overtime_minutes, 40);
+          assert.equal(saved.overtime_status, "pending");
+          // Reviewers are emailed once the clock-out is saved (after the response).
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.deepEqual(overtimeNotified, [log.id]);
+
+          const report = await (await fetch(`${logsBase}/clock-outs?from=2001-02-01`)).json();
+          assert.ok(Array.isArray(report), JSON.stringify(report));
+          const listed = report.find((r) => r.id === log.id);
+          assert.equal(listed?.overtime_status, "pending");
+          assert.equal(listed?.late_clock_out_reason, "Emergency admission");
+
+          const review = (body) =>
+            fetch(`${logsBase}/${log.id}/overtime`, {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            });
+          assert.equal((await review({ decision: "approved", approved_minutes: 41 })).status, 400);
+          assert.equal((await review({ decision: "rejected" })).status, 400);
+          const approved = await (
+            await review({ decision: "approved", approved_minutes: 30 })
+          ).json();
+          assert.equal(approved.overtime_status, "approved");
+          assert.equal(approved.overtime_approved_minutes, 30);
+          assert.equal(approved.overtime_reviewed_by, admin);
+
+          // Within the grace period: no reason, no overtime.
+          const onTime = await open(10);
+          const onTimeSaved = await (await clockOut(onTime.id)).json();
+          assert.equal(onTimeSaved.overtime_minutes, null);
+          assert.equal(onTimeSaved.overtime_status, null);
+          assert.equal(onTimeSaved.late_clock_out_reason, null);
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.deepEqual(overtimeNotified, [log.id], "No email without overtime");
+
+          // Automatic mode: never later than the scheduled end, nothing to review.
+          await setMode({ mode: "auto", late_grace_minutes: 15, close_forgotten_after_hours: 6 });
+          const auto = await open(200);
+          const autoSaved = await (await clockOut(auto.id)).json();
+          assert.equal(Date.parse(autoSaved.actual_ended_at), Date.parse(auto.expected_end_at));
+          assert.equal(autoSaved.end_method, "auto");
+          assert.equal(autoSaved.overtime_minutes, null);
+        } finally {
+          await pool.query("DELETE FROM portal_settings WHERE key='shift_end_settings'");
+          await pool.query(
+            "DELETE FROM shift_logs WHERE nurse_id=$1 AND shift_date < '2001-12-31'",
+            [nurse.id],
+          );
+        }
+      },
+    );
+    await t.test("overtime emails go to the site's matrons, the CNOs and HR", async () => {
+      const { overtimeRecipients } = require("./lib/overtime-notifications");
+      const people = {
+        cno: "20000000-0000-4000-8000-000000000001",
+        hr: "20000000-0000-4000-8000-000000000002",
+        matronHere: "20000000-0000-4000-8000-000000000003",
+        matronElsewhere: "20000000-0000-4000-8000-000000000004",
+        colleague: "20000000-0000-4000-8000-000000000005",
+        inactiveCno: "20000000-0000-4000-8000-000000000006",
+      };
+      const roles = {
+        cno: "cno",
+        hr: "hr_admin",
+        matronHere: "chief_matron",
+        matronElsewhere: "chief_matron",
+        colleague: "nurse",
+        inactiveCno: "cno",
+      };
+      try {
+        for (const [key, id] of Object.entries(people)) {
+          await pool.query(
+            "INSERT INTO profiles (id, full_name, email, is_active) VALUES ($1, $2, $3, $4)",
+            [id, `Overtime ${key}`, `${key}@example.test`, key !== "inactiveCno"],
+          );
+          await pool.query("INSERT INTO user_roles (user_id, role) VALUES ($1, $2)", [
+            id,
+            roles[key],
+          ]);
+        }
+        await pool.query(
+          `INSERT INTO nurses (name, facility, role, profile_id)
+           VALUES ('Overtime matronHere', 'Ikoyi', 'Matron', $1), ('Overtime matronElsewhere', 'Other', 'Matron', $2)`,
+          [people.matronHere, people.matronElsewhere],
+        );
+        const recipients = await overtimeRecipients(pool, {
+          facility: "Ikoyi",
+          nurseProfileId: reader,
+        });
+        assert.deepEqual(recipients.map((r) => r.email).sort(), [
+          "cno@example.test",
+          "hr@example.test",
+          "matronHere@example.test",
+        ]);
+        // A matron's own overtime is not emailed back to them.
+        const own = await overtimeRecipients(pool, {
+          facility: "Ikoyi",
+          nurseProfileId: people.matronHere,
+        });
+        assert.ok(!own.some((r) => r.id === people.matronHere));
+      } finally {
+        await pool.query("DELETE FROM nurses WHERE profile_id = ANY($1::uuid[])", [
+          Object.values(people),
+        ]);
+        await pool.query("DELETE FROM user_roles WHERE user_id = ANY($1::uuid[])", [
+          Object.values(people),
+        ]);
+        await pool.query("DELETE FROM profiles WHERE id = ANY($1::uuid[])", [
+          Object.values(people),
+        ]);
+      }
+    });
+    await t.test("approval emails go to whoever holds the permission, CNO or not", async () => {
+      const {
+        approverRoles,
+        activeApprovers,
+        withApproverRoles,
+      } = require("./lib/approver-recipients");
+      const people = {
+        cno: "21000000-0000-4000-8000-000000000001",
+        matron: "21000000-0000-4000-8000-000000000002",
+        granted: "21000000-0000-4000-8000-000000000003",
+      };
+      const roles = { cno: "cno", matron: "chief_matron", granted: "nurse" };
+      const saved = await pool.query("SELECT value FROM portal_settings WHERE key='capabilities'");
+      const setCaps = (value) =>
+        pool.query("INSERT INTO portal_settings (key, value) VALUES ('capabilities', $1::jsonb)", [
+          JSON.stringify(value),
+        ]);
+      try {
+        for (const [key, id] of Object.entries(people)) {
+          await pool.query(
+            "INSERT INTO profiles (id, full_name, email, is_active) VALUES ($1, $2, $3, true)",
+            [id, `Approver ${key}`, `${key}@approver.test`],
+          );
+          await pool.query("INSERT INTO user_roles (user_id, role) VALUES ($1, $2)", [
+            id,
+            roles[key],
+          ]);
+        }
+        await pool.query("DELETE FROM portal_settings WHERE key='capabilities'");
+        // With a CNO: the default holders, unchanged from before.
+        assert.deepEqual(await approverRoles(pool, "approve_rota", ["admin", "cno"]), ["cno"]);
+        assert.deepEqual(
+          (await activeApprovers(pool, "approve_rota", ["admin", "cno"])).map((p) => p.id),
+          [people.cno],
+        );
+        await pool.query("DELETE FROM hospital_roles WHERE hospital_id = $1 AND role_key = 'cno'", [
+          LAGOON,
+        ]);
+        // No CNO and nobody else holds it: administrators, never nobody.
+        assert.deepEqual(await approverRoles(pool, "approve_rota", ["admin", "cno"]), ["admin"]);
+        // No CNO, a matron holds it, and one person was given it individually.
+        await setCaps([{ key: "approve_rota", roles: ["admin", "cno", "chief_matron"] }]);
+        await pool.query(
+          "INSERT INTO user_capability_overrides (user_id, capability_key) VALUES ($1, 'approve_rota')",
+          [people.granted],
+        );
+        assert.deepEqual(
+          (await activeApprovers(pool, "approve_rota", ["admin", "cno"]))
+            .map((p) => p.email)
+            .filter((e) => e?.endsWith("@approver.test"))
+            .sort(),
+          ["granted@approver.test", "matron@approver.test"],
+        );
+        assert.deepEqual(
+          await withApproverRoles(pool, ["head_nurse", "cno", "admin"], "approve_rota"),
+          ["head_nurse", "admin", "chief_matron"],
+        );
+        assert.deepEqual(await withApproverRoles(pool, ["head_nurse"], "approve_rota"), [
+          "head_nurse",
+        ]);
+      } finally {
+        await pool.query(
+          "INSERT INTO hospital_roles (hospital_id, role_key) VALUES ($1, 'cno') ON CONFLICT DO NOTHING",
+          [LAGOON],
+        );
+        await pool.query("DELETE FROM portal_settings WHERE key='capabilities'");
+        if (saved.rows[0]) await setCaps(saved.rows[0].value);
+        await pool.query("DELETE FROM user_capability_overrides WHERE user_id = ANY($1::uuid[])", [
+          Object.values(people),
+        ]);
+        await pool.query("DELETE FROM user_roles WHERE user_id = ANY($1::uuid[])", [
+          Object.values(people),
+        ]);
+        await pool.query("DELETE FROM profiles WHERE id = ANY($1::uuid[])", [
+          Object.values(people),
+        ]);
+      }
+    });
     await t.test("SQL auto-end credit matches manual attendance arithmetic", async () => {
       const { creditedAttendanceHours } = require("./lib/configured-attendance");
       const definition = {
@@ -1467,7 +1732,12 @@ async function scenarios(t) {
         const module = { exports: {} };
         vm.runInNewContext(read("nurse-api/lib/auto-close-period.js"), {
           module,
-          require: (name) => (name === "../db" ? pool : { periodShiftReadiness }),
+          require: (name) =>
+            name === "../db"
+              ? pool
+              : name === "./shift-end-settings"
+                ? require("./lib/shift-end-settings")
+                : { periodShiftReadiness },
         });
         const result = await module.exports.closeCompletedPeriod();
         assert.equal(result.closed, true);
@@ -3153,6 +3423,141 @@ async function scenarios(t) {
         1,
         "Weekday policy is unchanged",
       );
+    });
+    await t.test("locum invites are emailed and every acceptance emails the matrons", async () => {
+      await migrate("006_locum_nurses_needed.sql");
+      const locumBase = base.slice(0, base.indexOf("/api/")) + "/api/locum";
+      const date = "2098-03-03";
+      const ids = {
+        matron: "30000000-0000-4000-8000-000000000001",
+        cno: "30000000-0000-4000-8000-000000000002",
+        withLogin: "30000000-0000-4000-8000-000000000003",
+        otherSiteMatron: "30000000-0000-4000-8000-000000000004",
+      };
+      const waitForMail = async (count) => {
+        for (let i = 0; i < 100 && locumMail.length < count; i++)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        return locumMail.splice(0);
+      };
+      let requestId;
+      let nurseIds = [];
+      try {
+        for (const [key, id] of Object.entries(ids))
+          await pool.query("INSERT INTO profiles (id, full_name, email) VALUES ($1, $2, $3)", [
+            id,
+            `Locum ${key}`,
+            `${key}@example.test`,
+          ]);
+        await pool.query(
+          "INSERT INTO user_roles (user_id, role) VALUES ($1, 'chief_matron'), ($2, 'cno'), ($3, 'nurse'), ($4, 'chief_matron')",
+          [ids.matron, ids.cno, ids.withLogin, ids.otherSiteMatron],
+        );
+        nurseIds = (
+          await pool.query(
+            `INSERT INTO nurses (name, role, ward, facility, profile_id, email) VALUES
+                 ('Locum matron', 'Matron', NULL, 'Ikoyi', $1, NULL),
+                 ('Locum withLogin', 'Nurse', 'GOPD', 'Ikoyi', $2, NULL),
+                 ('Locum recordOnly', 'Nurse', 'GOPD', 'Ikoyi', NULL, 'record@example.test'),
+                 ('Locum noEmail', 'Nurse', 'GOPD', 'Ikoyi', NULL, NULL),
+                 ('Locum other matron', 'Matron', NULL, 'Other', $3, NULL)
+               RETURNING id, name`,
+            [ids.matron, ids.withLogin, ids.otherSiteMatron],
+          )
+        ).rows;
+        const invitees = nurseIds.filter(
+          (n) => n.name !== "Locum matron" && n.name !== "Locum other matron",
+        );
+        for (const n of invitees)
+          await pool.query(
+            "INSERT INTO shift_assignments(nurse_id,ward,shift_date,shift,status) VALUES ($1,'GOPD',$2,'OFF','published')",
+            [n.id, date],
+          );
+        requestId = (
+          await pool.query(
+            `INSERT INTO locum_requests(shift_date,shift,facility,ward,nurses_in_ward,ventilated_patients,hdu_nurses,requested_by,requested_by_name,status,nurses_needed,reviewed_by)
+               VALUES ($1,'M','Ikoyi','ICU',0,0,0,$2,'Locum matron','approved',2,$3) RETURNING id`,
+            [date, ids.matron, ids.cno],
+          )
+        ).rows[0].id;
+        locumMail.splice(0);
+
+        const sent = await fetch(`${locumBase}/invites`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(
+            invitees.map((n) => ({
+              locum_request_id: requestId,
+              nurse_id: n.id,
+              nurse_name: n.name,
+              status: "pending",
+            })),
+          ),
+        });
+        assert.equal(sent.status, 201);
+        const invites = await waitForMail(2);
+        assert.deepEqual(invites.map((m) => m.to).sort(), [
+          "record@example.test",
+          "withLogin@example.test",
+        ]);
+        assert.match(invites[0].subject, /^Locum shift invite — ICU/);
+        // The audit entry is written after the emails go out, in the background.
+        let audit;
+        for (let i = 0; i < 50 && !audit; i++) {
+          ({
+            rows: [audit],
+          } = await pool.query(
+            "SELECT target FROM audit_logs WHERE action = 'Locum invite emails sent' ORDER BY created_at DESC LIMIT 1",
+          ));
+          if (!audit) await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.match(audit?.target ?? "", /2 emailed; no email address for Locum noEmail/);
+
+        const claim = (userId) =>
+          fetch(`${locumBase}/requests/${requestId}/claim`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-test-user": userId },
+            body: "{}",
+          });
+        // First of two places: the requesting matron and the site's chief
+        // matrons hear (not another site's matron, not yet the CNO).
+        assert.equal((await claim(ids.withLogin)).status, 200);
+        const first = await waitForMail(1);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        first.push(...locumMail.splice(0));
+        assert.deepEqual(
+          first.map((m) => m.to),
+          ["matron@example.test"],
+        );
+        assert.match(first[0].subject, /^Locum shift accepted — ICU/);
+        assert.match(first[0].bodyHtml, /1 of 2 places are filled; 1 still open/);
+
+        // Last place (a nurse linked by name, like staff without profile_id).
+        await pool.query(
+          "INSERT INTO profiles (id, full_name, email) VALUES ($1, 'Locum recordOnly', NULL)",
+          ["30000000-0000-4000-8000-000000000005"],
+        );
+        assert.equal((await claim("30000000-0000-4000-8000-000000000005")).status, 200);
+        const filled = await waitForMail(3);
+        const toMatronAndCno = filled.filter((m) => /Locum shift filled — ICU/.test(m.subject));
+        assert.deepEqual(toMatronAndCno.map((m) => m.to).sort(), [
+          "cno@example.test",
+          "matron@example.test",
+        ]);
+        assert.match(toMatronAndCno[0].bodyHtml, /All of 2 places are now filled/);
+      } finally {
+        locumMail.splice(0);
+        if (requestId) {
+          await pool.query("DELETE FROM locum_invites WHERE locum_request_id = $1", [requestId]);
+          await pool.query("DELETE FROM locum_requests WHERE id = $1", [requestId]);
+        }
+        await pool.query("DELETE FROM shift_assignments WHERE shift_date = $1", [date]);
+        await pool.query("DELETE FROM nurses WHERE id = ANY($1::uuid[])", [
+          nurseIds.map((n) => n.id),
+        ]);
+        const profileIds = [...Object.values(ids), "30000000-0000-4000-8000-000000000005"];
+        await pool.query("DELETE FROM user_roles WHERE user_id = ANY($1::uuid[])", [profileIds]);
+        await pool.query("DELETE FROM profiles WHERE id = ANY($1::uuid[])", [profileIds]);
+      }
     });
     await t.test(
       "concurrent locum claims atomically accept invites without overfilling",

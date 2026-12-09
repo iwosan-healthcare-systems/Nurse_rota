@@ -45,7 +45,7 @@ export const Route = createFileRoute("/_app/approvals")({
       { title: "Approvals — Nurses Rota" },
       {
         name: "description",
-        content: "Rota approval workflow: Draft → Submitted → CNO Approved → Published.",
+        content: "Rota approval workflow: Draft → Submitted → Approved → Published.",
       },
     ],
   }),
@@ -82,7 +82,8 @@ type ApprovalStep = { key: string; label: string; status: string };
 const STEPS: ApprovalStep[] = [
   { key: "draft", label: "Draft", status: "draft" },
   { key: "submitted", label: "Submitted", status: "submitted" },
-  { key: "cno_approved", label: "CNO", status: "cno_approved" },
+  // Shown as the approving role at this hospital (see approvedStep below).
+  { key: "cno_approved", label: "Approved", status: "cno_approved" },
   { key: "published", label: "Published", status: "published" },
 ];
 
@@ -239,7 +240,8 @@ const FW_LABELS: Record<FacilityWideGroup, string> = {
 
 const STATUS_LABELS: Record<WindowStatus, string> = {
   draft: "Draft",
-  submitted: "Awaiting CNO Approval",
+  // Shown as "Awaiting {approver} Approval" (see statusLabel below).
+  submitted: "Awaiting Approval",
   cno_approved: "Awaiting Publication",
   published: "Published",
 };
@@ -261,7 +263,14 @@ function ApprovalsPage() {
     canPublishRota,
     canRevertPublished,
     canGrantRotaEditAccess,
+    approverName,
   } = useAuth();
+  // Who approves rotas and decides edit access at this hospital (e.g. "CNO").
+  const rotaApprover = approverName("approve_rota");
+  const editAccessApprover = approverName("grant_rota_edit_access");
+  const approvedStep = rotaApprover === "CNO" ? "CNO" : "Approved";
+  const statusLabel = (status: WindowStatus) =>
+    status === "submitted" ? `Awaiting ${rotaApprover} Approval` : STATUS_LABELS[status];
   const qc = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
@@ -937,7 +946,7 @@ ${staffing?.html ?? ""}
     if (win.status === "submitted" && canApproveRota) {
       canApprove = true;
       nextStatus = "cno_approved";
-      approveLabel = "Approve (CNO)";
+      approveLabel = `Approve (${rotaApprover})`;
     } else if (win.status === "cno_approved" && canPublish) {
       canApprove = true;
       nextStatus = "published";
@@ -989,7 +998,7 @@ ${staffing?.html ?? ""}
             ) : (
               <Clock className="h-3 w-3" />
             )}
-            {STATUS_LABELS[win.status]}
+            {statusLabel(win.status)}
           </span>
         </div>
 
@@ -1041,7 +1050,7 @@ ${staffing?.html ?? ""}
                         active ? "font-semibold text-foreground" : "text-muted-foreground",
                       )}
                     >
-                      {step.label}
+                      {step.key === "cno_approved" ? approvedStep : step.label}
                     </span>
                   </div>
                   {!last && (
@@ -1145,7 +1154,7 @@ ${staffing?.html ?? ""}
     <div className="space-y-5">
       <PageHeader
         title="Approval Workflow"
-        subtitle="Draft → Submitted → CNO Approved → Published"
+        subtitle={`Draft → Submitted → ${rotaApprover === "CNO" ? "CNO Approved" : "Approved"} → Published`}
       />
 
       {/* Tabs */}
@@ -1179,7 +1188,7 @@ ${staffing?.html ?? ""}
                 <div className="flex items-start gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:bg-amber-950/20 dark:text-amber-300 dark:border-amber-700">
                   <Clock className="mt-0.5 h-4 w-4 shrink-0" />
                   <div>
-                    <p className="font-medium">Draft rota awaiting CNO approval</p>
+                    <p className="font-medium">Draft rota awaiting {rotaApprover} approval</p>
                     <p className="mt-0.5 opacity-80">
                       The draft for the period starting {fmtWD(workflowStatus.nextPeriodStart)} has
                       been submitted. Review and approve it below.
@@ -1195,9 +1204,9 @@ ${staffing?.html ?? ""}
                   <div>
                     <p className="font-medium">Rota approved — ready to publish</p>
                     <p className="mt-0.5 opacity-80">
-                      CNO has approved the rota for {fmtWD(workflowStatus.nextPeriodStart)}. Publish
-                      it so nurses can view their schedule (or it auto-publishes at the T-14
-                      deadline).
+                      {rotaApprover} has approved the rota for{" "}
+                      {fmtWD(workflowStatus.nextPeriodStart)}. Publish it so nurses can view their
+                      schedule (or it auto-publishes at the T-14 deadline).
                     </p>
                   </div>
                 </div>
@@ -1389,7 +1398,7 @@ ${staffing?.html ?? ""}
                         <p className="text-xs mt-1">{req.reason}</p>
                         {req.review_note && (
                           <p className="text-xs text-muted-foreground mt-1">
-                            {req.status === "Expired" ? "" : "CNO note: "}
+                            {req.status === "Expired" ? "" : `${editAccessApprover} note: `}
                             {req.review_note}
                           </p>
                         )}

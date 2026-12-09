@@ -815,7 +815,10 @@ function parseRegenKey(key: string) {
 // head_nurse and chief_matron) and ManagementDashboard. Queries are deduplicated
 // by TanStack Query when both components mount simultaneously.
 function ManagementAlerts() {
-  const { isAdmin, nurseFacility, canApproveLeave, activeRole, user } = useAuth();
+  const { isAdmin, nurseFacility, canApproveLeave, activeRole, user, approverName } = useAuth();
+  // Who approves rotas and grants edit access at this hospital (e.g. "CNO").
+  const rotaApprover = approverName("approve_rota");
+  const editAccessApprover = approverName("grant_rota_edit_access");
 
   const canSeeRegen = activeRole === "head_nurse" || isAdmin;
   const canSeePlc = canApproveLeave;
@@ -928,7 +931,7 @@ function ManagementAlerts() {
     const parts: string[] = [];
     if (stageCounts.draft > 0) parts.push(`${stageCounts.draft} still in draft`);
     if (highlight !== "submitted" && stageCounts.submitted > 0)
-      parts.push(`${stageCounts.submitted} submitted, awaiting CNO`);
+      parts.push(`${stageCounts.submitted} submitted, awaiting ${rotaApprover}`);
     if (highlight !== "cno_approved" && stageCounts.cno_approved > 0)
       parts.push(`${stageCounts.cno_approved} approved, not yet published`);
     if (highlight !== "published" && stageCounts.published > 0)
@@ -974,16 +977,16 @@ function ManagementAlerts() {
     }
   } else if (stage === "draft") {
     wfTimelineTitle = `Draft rota generated for ${wfPeriodStr}`;
-    wfTimelineDetail = `Open for edits (by request to CNO) until ${fmtEditCloseDate} (T-17), when it's automatically submitted for CNO review.`;
+    wfTimelineDetail = `Open for edits (by request to ${editAccessApprover}) until ${fmtEditCloseDate} (T-17), when it's automatically submitted for ${rotaApprover} review.`;
   } else if (stage === "submitted") {
     wfTimelineTitle = totalUnits
-      ? `${stageCounts?.submitted ?? 0} of ${totalUnits} unit(s) submitted for CNO review — ${wfPeriodStr}`
-      : `Rota for ${wfPeriodStr} submitted for CNO review`;
-    wfTimelineDetail = `CNO approval is due by ${fmtPublishDeadline} (T-14).${unitCountsBreakdown("submitted")}`;
+      ? `${stageCounts?.submitted ?? 0} of ${totalUnits} unit(s) submitted for ${rotaApprover} review — ${wfPeriodStr}`
+      : `Rota for ${wfPeriodStr} submitted for ${rotaApprover} review`;
+    wfTimelineDetail = `${rotaApprover} approval is due by ${fmtPublishDeadline} (T-14).${unitCountsBreakdown("submitted")}`;
   } else if (stage === "cno_approved") {
     wfTimelineTitle = totalUnits
-      ? `${stageCounts?.cno_approved ?? 0} of ${totalUnits} unit(s) approved by CNO — ${wfPeriodStr}`
-      : `Rota for ${wfPeriodStr} approved by CNO`;
+      ? `${stageCounts?.cno_approved ?? 0} of ${totalUnits} unit(s) approved by ${rotaApprover} — ${wfPeriodStr}`
+      : `Rota for ${wfPeriodStr} approved by ${rotaApprover}`;
     wfTimelineDetail = `Ready to publish — auto-publishes ${fmtPublishDeadline} (T-14) if not published sooner.${unitCountsBreakdown("cno_approved")}`;
     wfTimelineDone = true;
   } else if (stage === "published") {
@@ -1085,7 +1088,7 @@ function ManagementAlerts() {
               {totalUnits
                 ? `${stageCounts?.submitted ?? 0} of ${totalUnits} unit(s)`
                 : "Draft rota"}{" "}
-              awaiting CNO approval
+              awaiting {rotaApprover} approval
             </p>
             <p className="text-sm text-amber-700 dark:text-amber-400 mt-1">
               Submitted for {wfPeriodStr}. Go to Approvals to review and approve.
@@ -1103,8 +1106,8 @@ function ManagementAlerts() {
               approved — ready to publish
             </p>
             <p className="text-sm text-amber-700 dark:text-amber-400 mt-1">
-              CNO-approved for {wfPeriodStr}. Go to Approvals to publish (or it auto-publishes at
-              the T-14 deadline).
+              Approved by {rotaApprover} for {wfPeriodStr}. Go to Approvals to publish (or it
+              auto-publishes at the T-14 deadline).
               {unitCountsBreakdown("cno_approved")}
             </p>
           </div>

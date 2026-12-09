@@ -1,7 +1,8 @@
 // Reminds whoever needs to act next on a rota unit sitting in an intermediate
 // stage, once its deadline is within 24 hours:
 //   submitted   → hr_admin, before the T-17 force-submit-is-moot deadline
-//   cno_approved → cno,      before the T-14 auto-publish deadline
+//   cno_approved → publish_rota holders (the CNO by default), before the T-14
+//                  auto-publish deadline
 // Mirrors the per-unit enumeration in auto-submit-draft.js / auto-publish-rota.js.
 const cron = require("node-cron");
 const pool = require("../db");
@@ -9,19 +10,10 @@ const { forEachHospital } = require("../lib/tenant-context");
 const { getWindowForPeriod, getUnitPeriod } = require("../lib/rota-period-dates");
 const { roleGroupOf, resolveUnitNurseIds } = require("../lib/force-submit-rota");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { activeApprovers } = require("../lib/approver-recipients");
 
 // Distinct from every other job's lock key — see jobs/auto-end-shifts.js for why.
 const AUTO_ROTA_APPROVAL_REMINDER_LOCK_KEY = 729323;
-
-async function activeProfilesWithRole(role) {
-  const { rows } = await pool.query(
-    `SELECT DISTINCT p.id, p.email FROM profiles p
-       JOIN user_roles ur ON ur.user_id = p.id AND ur.role = $1
-      WHERE p.is_active = true`,
-    [role],
-  );
-  return rows;
-}
 
 function addDays(dateStr, n) {
   const d = new Date(dateStr + "T00:00:00Z");
@@ -100,7 +92,7 @@ async function remindUnit({
   unitLabel,
   deadlineField,
   notifPrefix,
-  role,
+  capKey,
   subject,
   verb,
 }) {
@@ -116,7 +108,7 @@ async function remindUnit({
   const msUntilDeadline = deadline.getTime() - Date.now();
   if (msUntilDeadline <= 0 || msUntilDeadline > 24 * 3600 * 1000) return 0;
 
-  const recipients = await activeProfilesWithRole(role);
+  const recipients = await activeApprovers(pool, capKey, ["admin", "cno"]);
   const facilitySlug = facility.toLowerCase().replace(/\s+/g, "_");
   const unitSlug = String(unitLabel).toLowerCase().replace(/\s+/g, "_");
   let sent = 0;
@@ -154,8 +146,8 @@ async function runSendRotaApprovalReminders() {
         ...unit,
         deadlineField: "editCloseDate",
         notifPrefix: "rota_submit_approval_reminder",
-        role: "cno",
-        subject: `Reminder — rota for ${unit.unitLabel} still awaiting CNO approval`,
+        capKey: "approve_rota",
+        subject: `Reminder — rota for ${unit.unitLabel} still awaiting approval`,
         verb: "awaiting your approval",
       });
     }
@@ -165,9 +157,9 @@ async function runSendRotaApprovalReminders() {
         ...unit,
         deadlineField: "publishDeadline",
         notifPrefix: "rota_publish_approval_reminder",
-        role: "cno",
-        subject: `Reminder — rota for ${unit.unitLabel} is CNO-approved and awaiting publish`,
-        verb: "CNO-approved and awaiting publish",
+        capKey: "publish_rota",
+        subject: `Reminder — rota for ${unit.unitLabel} is approved and awaiting publish`,
+        verb: "approved and awaiting publish",
       });
     }
 

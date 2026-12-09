@@ -6,6 +6,7 @@ const cron = require("node-cron");
 const pool = require("../db");
 const { forEachHospital } = require("../lib/tenant-context");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { activeApprovers } = require("../lib/approver-recipients");
 
 // Distinct from every other job's lock key — see jobs/auto-end-shifts.js for why.
 const AUTO_LEAVE_APPROVAL_REMINDER_LOCK_KEY = 729320;
@@ -56,13 +57,14 @@ function swapDeadlineInstant(fromDate, shiftCode) {
 }
 
 // Mirrors the approver-routing logic in routes/leave-requests.js's POST /
-// handler exactly: CNO for a shift switch or for leave belonging to a chief
-// matron; chief matron(s) at the nurse's own facility for everything else.
+// handler exactly: whoever holds approve_shift_switch / approve_matron_leave
+// (the CNO by default) for a shift switch or a chief matron's own leave; chief
+// matron(s) at the nurse's own facility for everything else.
 async function resolveApprovers(nurseId, type) {
-  let approverRole = "chief_matron";
+  let approvalCap = null;
   let facilityFilter = null;
   if (type === "Swap") {
-    approverRole = "cno";
+    approvalCap = "approve_shift_switch";
   } else if (nurseId) {
     const { rows: roleRows } = await pool.query(
       `SELECT
@@ -74,11 +76,12 @@ async function resolveApprovers(nurseId, type) {
          (SELECT facility FROM nurses WHERE id = $1) AS facility`,
       [nurseId],
     );
-    if (roleRows[0]?.is_chief_matron) approverRole = "cno";
+    if (roleRows[0]?.is_chief_matron) approvalCap = "approve_matron_leave";
     else facilityFilter = roleRows[0]?.facility ?? null;
   }
+  if (approvalCap) return activeApprovers(pool, approvalCap, ["admin", "cno"]);
 
-  const params = facilityFilter ? [approverRole, facilityFilter] : [approverRole];
+  const params = facilityFilter ? ["chief_matron", facilityFilter] : ["chief_matron"];
   const facilityClause = facilityFilter
     ? "AND EXISTS (SELECT 1 FROM nurses n2 WHERE LOWER(n2.name) = LOWER(p.full_name) AND n2.facility = $2)"
     : "";

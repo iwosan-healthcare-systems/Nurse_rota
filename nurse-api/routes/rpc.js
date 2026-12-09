@@ -5,6 +5,7 @@ const { getNextPeriodDates } = require("../lib/rota-period-dates");
 const { closeCompletedPeriod } = require("../lib/auto-close-period");
 const { recordConfiguredMissedShifts } = require("../lib/configured-missed-shifts");
 const { periodFor } = require("../lib/rota-periods");
+const { getShiftEndSettings } = require("../lib/shift-end-settings");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
 // Mirrors lib/force-submit-rota.js's roleGroupOf, plus the "naday" bucket
@@ -59,16 +60,23 @@ router.post(
   "/auto-end-overdue-shifts",
   requireCapability("manage_rota_periods", ["admin", "cno"]),
   wrap(async (req, res) => {
-    // Round to 2 decimal places — consistent with the cron job.
-    const result = await pool.query(`
+    // Round to 2 decimal places — consistent with the cron job, including
+    // manual clock-out mode leaving shifts open for staff to clock out.
+    const shiftEnd = await getShiftEndSettings(pool);
+    const manual = shiftEnd.mode === "manual";
+    const result = await pool.query(
+      `
       UPDATE shift_logs
       SET ended_at     = expected_end_at,
+          end_method   = $1,
           hours_logged = CASE WHEN scheduling_definition IS NOT NULL THEN configured_attendance_hours(scheduling_definition,started_at,expected_end_at) ELSE ROUND(
             EXTRACT(EPOCH FROM (expected_end_at - started_at)) / 3600 * 100
           ) / 100 END
-      WHERE ended_at IS NULL AND expected_end_at < NOW()
+      WHERE ended_at IS NULL AND expected_end_at + make_interval(hours => $2) < NOW()
       RETURNING id, nurse_id, hours_logged, is_locum, is_swap
-    `);
+    `,
+      [manual ? "not_clocked_out" : "auto", manual ? shiftEnd.close_forgotten_after_hours : 0],
+    );
 
     for (const row of result.rows) {
       if (!row.is_locum && !row.is_swap && row.hours_logged) {

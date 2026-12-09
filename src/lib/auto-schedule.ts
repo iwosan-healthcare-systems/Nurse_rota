@@ -30,6 +30,8 @@ export interface NurseInput {
   ward: string | null;
   facility?: string | null;
   target_hours: number;
+  /** Recorded on the Staff page; used only by the optional gender mix on the rota. */
+  gender?: "male" | "female" | null;
 }
 
 export interface WardInput {

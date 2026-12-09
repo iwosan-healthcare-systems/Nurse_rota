@@ -10,6 +10,7 @@ const { applyValidatedAssignmentBatch } = require("../lib/configured-assignment-
 const { getWindowForPeriod, getUnitPeriod } = require("../lib/rota-period-dates");
 const { roleGroupOf, resolveUnitNurseIds } = require("../lib/force-submit-rota");
 const { sendMail, portalUrl } = require("../lib/mailer");
+const { withApproverRoles } = require("../lib/approver-recipients");
 const { isRotaJobPaused } = require("../lib/rota-job-pause");
 
 function fmtPeriodDate(d) {
@@ -30,7 +31,7 @@ const EMAIL_COPY = {
   }),
   rota_publish_deadline_missed: (facility, unitLabel, periodStart) => ({
     subject: `Action needed: rota not published — ${unitLabel}`,
-    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) hit the T-14 publish deadline still without CNO approval, so it was <strong>not</strong> published automatically. Please review and resolve.</p>`,
+    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) hit the T-14 publish deadline still without approval, so it was <strong>not</strong> published automatically. Please review and resolve.</p>`,
     ctaPath: "/approvals",
   }),
 };
@@ -207,7 +208,7 @@ async function runAutoPublish({ simulateToday } = {}) {
     }
     await pool
       .query(`INSERT INTO audit_logs (actor_name, action, target) VALUES ('system', $1, $2)`, [
-        "Rota NOT auto-published — CNO approval missing at T-14 deadline",
+        "Rota NOT auto-published — approval missing at T-14 deadline",
         `${row.facility} · ${unitLabel} · ${period.periodStart} → ${period.periodEnd}`,
       ])
       .catch(() => {});
@@ -268,7 +269,7 @@ async function notifyUnit(facility, prefix, unitLabel, periodStart, roles) {
     `SELECT DISTINCT p.id, p.email FROM profiles p
        JOIN user_roles ur ON ur.user_id = p.id
       WHERE ur.role = ANY($1) AND p.is_active = true`,
-    [roles],
+    [await withApproverRoles(pool, roles, "publish_rota")],
   );
   const copy = EMAIL_COPY[prefix]?.(facility, unitLabel, periodStart);
   for (const { id, email } of rows) {
