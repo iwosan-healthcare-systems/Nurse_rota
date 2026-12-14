@@ -236,6 +236,17 @@ async function scenarios(t) {
         "../lib/configured-assignment-swap": require("./lib/configured-assignment-swap"),
         "../lib/configured-assignment-batch": require("./lib/configured-assignment-batch"),
         "../lib/approver-recipients": require("./lib/approver-recipients"),
+        "../lib/role-groups": require("./lib/role-groups"),
+      }),
+    );
+    app.use(
+      "/api/wards",
+      load("nurse-api/routes/wards.js", {
+        "../db": pool,
+        "../middleware/capability": capability,
+        "../lib/ward-staffing": require("./lib/ward-staffing"),
+        "../lib/locum-questions": require("./lib/locum-questions"),
+        "../lib/hospital-defaults": require("./lib/hospital-defaults"),
       }),
     );
     app.use(
@@ -246,6 +257,7 @@ async function scenarios(t) {
         "../lib/claim-locum": require("./lib/claim-locum"),
         "../lib/locum-shift-options": require("./lib/locum-shift-options"),
         "../lib/ward-assessment": require("./lib/ward-assessment"),
+        "../lib/locum-questions": require("./lib/locum-questions"),
         "../lib/approver-recipients": require("./lib/approver-recipients"),
         "../lib/mailer": {
           sendMail: async (message) => {
@@ -2024,6 +2036,7 @@ async function scenarios(t) {
         const { forceSubmitUnit } = load("nurse-api/lib/force-submit-rota.js", {
           "../db": pool,
           "./rota-deadline-settings": {},
+          "./role-groups": require("./lib/role-groups"),
           "./configured-assignment-batch": require("./lib/configured-assignment-batch"),
         });
         const { rows: cells } = await pool.query(
@@ -3876,8 +3889,110 @@ async function scenarios(t) {
       assert.equal(general.unit_kind, "general");
       assert.equal(general.ews_over_3, 2);
       assert.equal(general.icu_patients, null);
+      assert.equal(general.assessment_answers, null);
+
+      // Whoever holds approve_locum gets the review bell, and deciding clears it.
+      const approver = "22000000-0000-4000-8000-000000000001";
+      await pool.query(
+        "INSERT INTO profiles (id, full_name, email, is_active) VALUES ($1, 'Locum approver', 'locum@approver.test', true)",
+        [approver],
+      );
+      await pool.query("INSERT INTO user_roles (user_id, role) VALUES ($1, 'nurse')", [approver]);
+      await pool.query(
+        "INSERT INTO user_capability_overrides (user_id, capability_key) VALUES ($1, 'approve_locum')",
+        [approver],
+      );
+      const bell = async (id, expected) => {
+        let row;
+        for (let i = 0; i < 50 && row?.is_read !== expected; i++) {
+          if (i) await new Promise((r) => setTimeout(r, 20));
+          ({
+            rows: [row],
+          } = await pool.query(
+            "SELECT is_read FROM notification_state WHERE user_id = $1 AND notif_key = $2",
+            [approver, `locum_review_${id}`],
+          ));
+        }
+        return row?.is_read;
+      };
+      const rung = await (
+        await request("GOPD", {
+          ward_patients: 1,
+          nurses_in_ward: 1,
+          nurse_interns: 0,
+          ews_over_3: 0,
+        })
+      ).json();
+      assert.equal(await bell(rung.id, false), false, "Unread bell for the approver");
+      await fetch(`${locumRoot}/requests/${rung.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: "declined", decline_reason: "Test" }),
+      });
+      assert.equal(await bell(rung.id, true), true, "Cleared once decided");
+      await pool.query("DELETE FROM locum_requests WHERE id = $1", [rung.id]);
+      await pool.query("DELETE FROM notification_state WHERE user_id = $1", [approver]);
+      await pool.query("DELETE FROM user_capability_overrides WHERE user_id = $1", [approver]);
+      await pool.query("DELETE FROM user_roles WHERE user_id = $1", [approver]);
+      await pool.query("DELETE FROM profiles WHERE id = $1", [approver]);
+
+      // The job roles offered for staff come from each site's saved rules.
+      const { jobRoles } = require("./lib/job-roles");
+      const offered = await jobRoles(pool);
+      assert.ok(offered.default.includes("Nurse"));
+      for (const site of Object.values(offered.sites)) assert.ok(site.active.length > 0);
+
+      // A ward's own questions, set on the Wards page, replace the original ones.
+      const wardsRoot = base.slice(0, base.indexOf("/api/")) + "/api/wards";
+      const {
+        rows: [own],
+      } = await pool.query(
+        "INSERT INTO wards(name,facility) VALUES('Question Ward','No such facility') RETURNING id",
+      );
+      const setQuestions = (locum_questions, headers = {}) =>
+        fetch(`${wardsRoot}/${own.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({ locum_questions }),
+        });
+      const listed = async () =>
+        (await (await fetch(wardsRoot)).json()).find((w) => w.id === own.id);
+      assert.equal((await listed()).original_locum_questions, true);
+      const questions = [
+        { id: "beds", question: "Beds open?", type: "number", required: true },
+        { id: "vent", question: "Anyone ventilated?", type: "yes_no", required: false },
+      ];
+      assert.equal((await setQuestions(questions, { "x-test-user": reader })).status, 403);
+      assert.equal((await setQuestions([{ id: "x", question: "", type: "number" }])).status, 400);
+      assert.equal((await setQuestions(questions)).status, 200);
+      const stored = await listed();
+      assert.deepEqual(stored.locum_questions, questions);
+      assert.equal(stored.original_locum_questions, false);
+      assert.match(
+        (await (await request("Question Ward", unit)).json()).error,
+        /Beds open/,
+        "The original answers do not count",
+      );
+      const answered = await request("Question Ward", {
+        assessment_answers: { beds: "3", vent: "no" },
+      });
+      const custom = await answered.json();
+      assert.equal(answered.status, 201, JSON.stringify(custom));
+      assert.equal(custom.unit_kind, null);
+      assert.equal(custom.nurses_in_ward, null);
+      assert.deepEqual(
+        custom.assessment_answers.map((a) => [a.question, a.answer]),
+        [
+          ["Beds open?", 3],
+          ["Anyone ventilated?", "No"],
+        ],
+      );
+      // Back to the original questions.
+      assert.equal((await setQuestions(null)).status, 200);
+      assert.equal((await listed()).original_locum_questions, true);
+      await pool.query("DELETE FROM wards WHERE id=$1", [own.id]);
       await pool.query("DELETE FROM locum_requests WHERE id=ANY($1::uuid[])", [
-        [saved.id, general.id],
+        [saved.id, general.id, custom.id],
       ]);
     });
     await t.test("locum requests use the governing configuration's shift definitions", async () => {
@@ -4453,6 +4568,57 @@ async function scenarios(t) {
             })
           ).status,
           400,
+        );
+
+        // The Rota page's legend reads the site's own shift times.
+        const rules = (await call(`${root}/rota-rules?facility=Other&date=${next.start}`)).body;
+        // Only shifts this site's roles can work, so not the unused built-in ones.
+        assert.deepEqual(rules.shifts, [
+          { code: "EVE", name: "Evening", start: "13:00", end: "21:00" },
+        ]);
+
+        // Nursing assistants on a separate schedule: one group for the whole site,
+        // without a ward, from the period the rules apply to.
+        const {
+          rows: [assistant],
+        } = await pool.query(
+          "INSERT INTO nurses(name,role,ward,facility,is_active,target_hours) VALUES('Separate NA','Nursing Assistant',$1,'Other',true,160) RETURNING id",
+          [ward.name],
+        );
+        const tied = (await call(`${otherBase}/versions/${current.id}`)).body;
+        for (const role of tied.configuration.roles)
+          if (role.category === "na")
+            Object.assign(role, { scope: "facility", approvalGroup: "na", useWardPattern: false });
+        const separated = await call(`${otherBase}/versions/${current.id}`, "PUT", {
+          revision: tied.revision,
+          configuration: tied.configuration,
+        });
+        assert.equal(separated.status, 200, JSON.stringify(separated.body));
+        const { timeline } = (await call(`${root}/role-groups?date=9999-12-31`)).body;
+        assert.equal(timeline.Other[0].roles["nursing assistant"], "na");
+        assert.equal(timeline.Other[0].from, separated.body.appliesFrom);
+        const ownRota = await call(`${root}/rota-generate`, "POST", {
+          facility: "Other",
+          startDate: next.start,
+          group: "na",
+        });
+        assert.equal(ownRota.status, 201, JSON.stringify(ownRota.body));
+        const { rows: cells } = await pool.query(
+          "SELECT DISTINCT ward FROM shift_assignments WHERE nurse_id=$1 AND shift_date>=$2",
+          [assistant.id, next.start],
+        );
+        assert.deepEqual(cells, [{ ward: null }]);
+        const { resolveUnitNurseIds } = load("nurse-api/lib/force-submit-rota.js", {
+          "../db": pool,
+          "./rota-deadline-settings": {},
+          "./role-groups": require("./lib/role-groups"),
+          "./configured-assignment-batch": {},
+        });
+        assert.ok(
+          (await resolveUnitNurseIds({ facility: "Other", ward: null, roleGroup: "na" })).includes(
+            assistant.id,
+          ),
+          "Submission and approval jobs find the assistants' rota",
         );
       },
     );

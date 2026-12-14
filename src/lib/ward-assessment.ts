@@ -4,6 +4,8 @@
 // ICU patients, an "ICU/HDU" ward about both); every other ward answers ward
 // census questions. Mirrors nurse-api/lib/ward-assessment.js.
 
+import type { LocumAnswer } from "@/lib/locum-questions";
+
 export type AssessmentField =
   | "icu_patients"
   | "hdu_patients"
@@ -95,11 +97,13 @@ export const ASSESSMENT_QUESTIONS: Record<
   ],
 };
 
-type AssessmentRecord = Partial<Record<AssessmentField, number | null>> & {
+export type AssessmentRecord = Partial<Record<AssessmentField, number | null>> & {
   unit_kind?: UnitKind | null;
   ward?: string | null;
   ventilated_patients?: number | null;
   hdu_nurses?: number | null;
+  /** Answers to the ward's own questions (src/lib/locum-questions.ts). */
+  assessment_answers?: LocumAnswer[] | null;
 };
 
 /** The answers shown in the app: only the current questions. Requests made with the
@@ -107,7 +111,11 @@ type AssessmentRecord = Partial<Record<AssessmentField, number | null>> & {
  * in the Locum Requests export (see assessmentExportColumns). Critical-care requests
  * show the unit questions their ward was asked, plus any answered (requests made
  * before the questions followed the ward answered all four). */
-export function assessmentAnswers(request: AssessmentRecord): { label: string; value: number }[] {
+export function assessmentAnswers(
+  request: AssessmentRecord,
+): { label: string; value: number | string }[] {
+  if (request.assessment_answers)
+    return request.assessment_answers.map((a) => ({ label: a.question, value: a.answer }));
   if (!request.unit_kind) return [];
   const asked =
     request.unit_kind === "critical" && request.ward
@@ -118,13 +126,14 @@ export function assessmentAnswers(request: AssessmentRecord): { label: string; v
     .map((q) => ({ label: q.label, value: request[q.field] ?? 0 }));
 }
 
-/** One spreadsheet column per question, current and earlier; blank where not asked. */
+/** One spreadsheet column per original question, current and earlier; blank where not asked. */
 export function assessmentExportColumns(
   request: AssessmentRecord,
 ): Record<string, number | string> {
   const kind = request.unit_kind;
   const asked = (field: AssessmentField) =>
     kind && ASSESSMENT_QUESTIONS[kind].some((q) => q.field === field) ? (request[field] ?? "") : "";
+  if (request.assessment_answers) return { "Assessment Form": "Ward's own questions" };
   return {
     "Assessment Form":
       kind === "critical" ? "ICU/HDU/NICU/SCBU" : kind === "general" ? "Ward" : "Earlier form",
@@ -141,5 +150,30 @@ export function assessmentExportColumns(
   };
 }
 
-/** Column widths matching assessmentExportColumns. */
+// Column widths matching assessmentExportColumns.
 export const ASSESSMENT_EXPORT_WIDTHS = [18, 12, 12, 12, 12, 13, 14, 13, 20, 30, 24];
+
+/**
+ * Spreadsheet columns for a set of requests: Lagoon's original questions (only
+ * when some request has them), then one column per question wards set themselves.
+ */
+export function assessmentExport(requests: AssessmentRecord[]) {
+  const original = requests.some((r) => !r.assessment_answers);
+  const own = [
+    ...new Set(requests.flatMap((r) => (r.assessment_answers ?? []).map((a) => a.question))),
+  ];
+  return {
+    widths: [...(original ? ASSESSMENT_EXPORT_WIDTHS : []), ...own.map(() => 24)],
+    columns: (request: AssessmentRecord): Record<string, number | string> => {
+      const row: Record<string, number | string> = {};
+      if (original) {
+        for (const key of Object.keys(assessmentExportColumns({}))) row[key] = "";
+        Object.assign(row, assessmentExportColumns(request));
+      }
+      for (const question of own)
+        row[question] =
+          request.assessment_answers?.find((a) => a.question === question)?.answer ?? "";
+      return row;
+    },
+  };
+}

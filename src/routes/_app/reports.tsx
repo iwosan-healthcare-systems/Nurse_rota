@@ -19,7 +19,7 @@ import {
 } from "@/lib/attendance-report";
 import { useCurrentRotaPeriod } from "@/lib/use-current-rota-period";
 import { printRowsAoa, printRowsHtml } from "@/lib/rota-teams";
-import { ASSESSMENT_EXPORT_WIDTHS, assessmentExportColumns } from "@/lib/ward-assessment";
+import { assessmentExport, type AssessmentRecord } from "@/lib/ward-assessment";
 import { rememberRotaPeriod, rotaPeriodEndFor } from "@/lib/rota-window";
 import { useState, useMemo, useEffect } from "react";
 import {
@@ -49,7 +49,6 @@ import { toast } from "sonner";
 import { xlsWorkbook, xlsAddJsonSheet, xlsAddAoaSheet, xlsDownload } from "@/lib/excel-export";
 import { useAuth } from "@/lib/auth-context";
 import {
-  isNADayType,
   enforceMinima,
   groupViolationsByDay,
   type WardInput,
@@ -57,7 +56,7 @@ import {
   type DraftAssignment,
   type SafetyViolation,
 } from "@/lib/auto-schedule";
-import { isGlobalHead, isInternType, isMatron, isPorterType } from "@/lib/role-groups";
+import { ROLE_GROUP_LABELS, unitGroupOf, type RoleGroup } from "@/lib/role-groups";
 import { Pagination, usePagination } from "@/components/Pagination";
 import { FacilityChips } from "@/components/FacilityChips";
 import { CategoryChartCard, type CategoryDatum } from "@/components/CategoryChartCard";
@@ -197,7 +196,7 @@ type LocumRequestFull = {
   accepted_by_nurse_name: string | null;
   accepted_at: string | null;
   created_at: string;
-} & Parameters<typeof assessmentExportColumns>[0];
+} & AssessmentRecord;
 type PeriodHours = {
   nurse_id: string;
   period_start: string;
@@ -244,23 +243,7 @@ type ArchiveAssignment = {
   period_start?: string | null;
   period_end?: string | null;
 };
-type FacilityWideGroup = "matron" | "head" | "porter" | "intern" | "naday";
-const FW_LABELS: Record<FacilityWideGroup, string> = {
-  matron: "Matron",
-  head: "Coverage Nurse",
-  porter: "Porter",
-  intern: "Nurse Intern",
-  naday: "Nursing Assistant - Day",
-};
-
-function roleGroupOf(role: string, facility?: string | null): FacilityWideGroup | null {
-  if (isMatron(role, facility)) return "matron";
-  if (isGlobalHead(role, facility)) return "head";
-  if (isPorterType(role, facility)) return "porter";
-  if (isInternType(role, facility)) return "intern";
-  if (isNADayType(role)) return "naday";
-  return null;
-}
+type FacilityWideGroup = RoleGroup;
 
 type ArchiveWindow = {
   startDate: string;
@@ -373,7 +356,7 @@ function groupArchiveWindows(
     } else {
       ward = null;
       const role = row.nurse_role ?? nurseToRole.get(row.nurse_id) ?? "";
-      roleGroup = roleGroupOf(role, fac);
+      roleGroup = unitGroupOf(role, fac);
       key = `${fac ?? "__NONE__"}|fw|${roleGroup ?? "other"}`;
     }
 
@@ -1247,6 +1230,7 @@ function ReportsContent() {
         filled: "Shift Filled",
         expired: "Time Elapsed",
       };
+      const assessment = assessmentExport(filteredLocumRequestsAll);
       const rows = filteredLocumRequestsAll.map((r) => ({
         Date: fmtDate(r.shift_date),
         "Shift Type": locumShiftName(r),
@@ -1254,7 +1238,7 @@ function ReportsContent() {
         Ward: r.ward,
         "Nurses Needed": r.nurses_needed,
         "Role Needed": r.role_needed ?? "",
-        ...assessmentExportColumns(r),
+        ...assessment.columns(r),
         Status: statusLabel[r.status] ?? r.status,
         "Requested By": r.requested_by_name,
         "Reviewed By": r.reviewed_by_name ?? "",
@@ -1271,7 +1255,7 @@ function ReportsContent() {
         16,
         12,
         16,
-        ...ASSESSMENT_EXPORT_WIDTHS,
+        ...assessment.widths,
         20,
         20,
         20,
@@ -1500,7 +1484,7 @@ ${staffToPrint
       const nurseRoleMap = new Map(nurses.map((n) => [n.id, n.role]));
       allAssignments = allAssignments.filter(
         (a) =>
-          roleGroupOf(a.nurse_role ?? nurseRoleMap.get(a.nurse_id) ?? "", win.facility) ===
+          unitGroupOf(a.nurse_role ?? nurseRoleMap.get(a.nurse_id) ?? "", win.facility) ===
           win.roleGroup,
       );
     }
@@ -1562,7 +1546,7 @@ ${staffToPrint
       const dates = dateRange(win.startDate, win.endDate);
       const wardLabel = win.ward
         ? ` — ${win.ward}`
-        : ` — ${win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
+        : ` — ${win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
       const facilityLabel = win.facility ? ` · ${win.facility}` : "";
       const violationsHtml =
         violations.length > 0
@@ -1635,7 +1619,7 @@ ${violationsHtml}
       const dates = dateRange(win.startDate, win.endDate);
       const wardLabel = win.ward
         ? ` — ${win.ward}`
-        : ` — ${win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
+        : ` — ${win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
       const facilityLabel = win.facility ? ` · ${win.facility}` : "";
       const title = `Nurse Rota: ${fmtDate(win.startDate)} — ${fmtDate(win.endDate)}${facilityLabel}${wardLabel}`;
       const headers = [
@@ -1715,7 +1699,7 @@ ${violationsHtml}
           const { activeNurses, assignMap, violations, definitions, cellOf } =
             await fetchScheduleData(win);
           const baseLabel =
-            win.ward ?? (win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff");
+            win.ward ?? (win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff");
           const label =
             isMultiFacility && win.facility ? `${baseLabel} — ${win.facility}` : baseLabel;
           return { label, activeNurses, assignMap, violations, definitions, cellOf };
@@ -3479,7 +3463,7 @@ ${sections}
                               <p className="text-sm font-semibold">
                                 {win.ward ??
                                   (win.roleGroup
-                                    ? FW_LABELS[win.roleGroup]
+                                    ? ROLE_GROUP_LABELS[win.roleGroup]
                                     : "Facility-Wide Staff")}
                               </p>
                               {win.facility && (

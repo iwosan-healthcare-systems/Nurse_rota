@@ -19,6 +19,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { Modal } from "./staff";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { daysBeforeNote, useRotaDeadlines } from "@/lib/rota-deadlines";
 import {
   assessCoverageGaps,
   assessScheduleStaffing,
@@ -33,8 +34,7 @@ import { printRowsAoa, printRowsHtml } from "@/lib/rota-teams";
 import { toast } from "sonner";
 import { useState, useMemo } from "react";
 import { cn } from "@/lib/utils";
-import { isNADayType } from "@/lib/auto-schedule";
-import { isGlobalHead, isInternType, isMatron, isPorterType } from "@/lib/role-groups";
+import { ROLE_GROUP_LABELS, unitGroupOf, type RoleGroup } from "@/lib/role-groups";
 import { FacilityChips } from "@/components/FacilityChips";
 import { xlsWorkbook, xlsAddAoaSheet, xlsAddJsonSheet, xlsDownload } from "@/lib/excel-export";
 import { Pagination, usePagination } from "@/components/Pagination";
@@ -64,7 +64,7 @@ type PendingRow = Omit<StaffingAssignment, "shift"> & {
 };
 
 type WindowStatus = "draft" | "submitted" | "cno_approved" | "published";
-type FacilityWideGroup = "matron" | "head" | "porter" | "intern" | "naday";
+type FacilityWideGroup = RoleGroup;
 
 type RotaWindow = {
   startDate: string;
@@ -94,15 +94,6 @@ function dominantStatus(statuses: string[]): WindowStatus {
   return "draft";
 }
 
-function roleGroupOf(role: string, facility?: string | null): FacilityWideGroup | null {
-  if (isMatron(role, facility)) return "matron";
-  if (isGlobalHead(role, facility)) return "head";
-  if (isPorterType(role, facility)) return "porter";
-  if (isInternType(role, facility)) return "intern";
-  if (isNADayType(role)) return "naday";
-  return null;
-}
-
 function groupIntoWindows(
   rows: PendingRow[],
   nurseToFacility: Map<string, string | null>,
@@ -129,7 +120,7 @@ function groupIntoWindows(
     } else {
       ward = null;
       const role = nurseToRole.get(row.nurse_id) ?? "";
-      roleGroup = roleGroupOf(role, fac);
+      roleGroup = unitGroupOf(role, fac);
       key = `${fac ?? "__NONE__"}|fw|${roleGroup ?? "other"}`;
     }
 
@@ -230,14 +221,6 @@ function dateRange(start: string, end: string): string[] {
   return out;
 }
 
-const FW_LABELS: Record<FacilityWideGroup, string> = {
-  matron: "Matron",
-  head: "Coverage Nurse",
-  porter: "Porter",
-  intern: "Nurse Intern",
-  naday: "Nursing Assistant - Day",
-};
-
 const STATUS_LABELS: Record<WindowStatus, string> = {
   draft: "Draft",
   // Shown as "Awaiting {approver} Approval" (see statusLabel below).
@@ -265,6 +248,7 @@ function ApprovalsPage() {
     canGrantRotaEditAccess,
     approverName,
   } = useAuth();
+  const deadlines = useRotaDeadlines();
   // Who approves rotas and decides edit access at this hospital (e.g. "CNO").
   const rotaApprover = approverName("approve_rota");
   const editAccessApprover = approverName("grant_rota_edit_access");
@@ -454,7 +438,7 @@ function ApprovalsPage() {
         let facilityNurses = allNurses.filter((n) => n.facility === win.facility);
         if (win.ward === null && win.roleGroup) {
           facilityNurses = facilityNurses.filter(
-            (n) => roleGroupOf(n.role, win.facility) === win.roleGroup,
+            (n) => unitGroupOf(n.role, win.facility) === win.roleGroup,
           );
         }
         const facilityIdSet = new Set(facilityNurses.map((n) => n.id));
@@ -577,7 +561,7 @@ function ApprovalsPage() {
     let candidates = allNurses.filter((n) => n.facility === win.facility);
     // For facility-wide role group cards, narrow to just that group's nurses.
     if (win.ward === null && win.roleGroup) {
-      candidates = candidates.filter((n) => roleGroupOf(n.role, win.facility) === win.roleGroup);
+      candidates = candidates.filter((n) => unitGroupOf(n.role, win.facility) === win.roleGroup);
     }
     const facilityIds = candidates.map((n) => n.id);
     if (!facilityIds.length) return null;
@@ -610,7 +594,7 @@ function ApprovalsPage() {
     setBusy(null);
     if (err) return toast.error(err);
     const targetLabel =
-      win.ward ?? (win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff");
+      win.ward ?? (win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff");
     await api
       .post("/audit-logs", {
         actor_id: user?.id,
@@ -665,7 +649,7 @@ function ApprovalsPage() {
     setBusy(null);
     if (err) return toast.error(err);
     const rejectLabel =
-      win.ward ?? (win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff");
+      win.ward ?? (win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff");
     await api
       .post("/audit-logs", {
         actor_id: user?.id,
@@ -704,7 +688,7 @@ function ApprovalsPage() {
     setBusy(null);
     if (err) return toast.error(err);
     const revertLabel =
-      win.ward ?? (win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff");
+      win.ward ?? (win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff");
     await api
       .post("/audit-logs", {
         actor_id: user?.id,
@@ -769,7 +753,7 @@ function ApprovalsPage() {
       win.ward === null && win.roleGroup
         ? fetchedAssignments.filter(
             (a) =>
-              roleGroupOf(a.nurse_role ?? nurseRoles.get(a.nurse_id) ?? "", win.facility) ===
+              unitGroupOf(a.nurse_role ?? nurseRoles.get(a.nurse_id) ?? "", win.facility) ===
               win.roleGroup,
           )
         : fetchedAssignments;
@@ -807,7 +791,7 @@ function ApprovalsPage() {
       const wardLabel =
         win.ward !== null
           ? ` — ${win.ward}`
-          : ` — ${win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
+          : ` — ${win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
       const title = `Nurse Rota: ${fmtDate(win.startDate)} — ${fmtDate(endDate)}${facilityLabel}${wardLabel}`;
       const headers = [
         "Nurse",
@@ -886,7 +870,7 @@ function ApprovalsPage() {
       const pdfWardLabel =
         win.ward !== null
           ? ` — ${win.ward}`
-          : ` — ${win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
+          : ` — ${win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff"}`;
       const html = `<!DOCTYPE html>
 <html><head>
 <meta charset="UTF-8">
@@ -967,7 +951,8 @@ ${staffing?.html ?? ""}
         <div className="px-4 py-3.5 border-b flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
             <p className="text-sm font-semibold leading-snug">
-              {win.ward ?? (win.roleGroup ? FW_LABELS[win.roleGroup] : "Facility-Wide Staff")}
+              {win.ward ??
+                (win.roleGroup ? ROLE_GROUP_LABELS[win.roleGroup] : "Facility-Wide Staff")}
             </p>
             {win.facility && (
               <p className="text-xs font-medium text-primary/80 mt-0.5">{win.facility}</p>
@@ -1206,7 +1191,8 @@ ${staffing?.html ?? ""}
                     <p className="mt-0.5 opacity-80">
                       {rotaApprover} has approved the rota for{" "}
                       {fmtWD(workflowStatus.nextPeriodStart)}. Publish it so nurses can view their
-                      schedule (or it auto-publishes at the T-14 deadline).
+                      schedule (or it auto-publishes at the deadline
+                      {daysBeforeNote(deadlines?.publish_deadline_days)}).
                     </p>
                   </div>
                 </div>
@@ -1373,7 +1359,8 @@ ${staffing?.html ?? ""}
                         <div className="flex items-center gap-2 flex-wrap">
                           <p className="text-sm font-medium">
                             {req.requested_by_name ?? "Head nurse"} · {req.facility} ·{" "}
-                            {req.ward ?? FW_LABELS[(req.role_group as FacilityWideGroup) ?? "head"]}
+                            {req.ward ??
+                              ROLE_GROUP_LABELS[(req.role_group as FacilityWideGroup) ?? "head"]}
                           </p>
                           <span
                             className={cn(
@@ -1465,7 +1452,7 @@ ${staffing?.html ?? ""}
               <p className="font-medium">
                 {decliningEditReq.requested_by_name ?? "Head nurse"} · {decliningEditReq.facility} ·{" "}
                 {decliningEditReq.ward ??
-                  FW_LABELS[(decliningEditReq.role_group as FacilityWideGroup) ?? "head"]}
+                  ROLE_GROUP_LABELS[(decliningEditReq.role_group as FacilityWideGroup) ?? "head"]}
               </p>
               <p className="text-xs text-muted-foreground mt-1">{decliningEditReq.reason}</p>
             </div>

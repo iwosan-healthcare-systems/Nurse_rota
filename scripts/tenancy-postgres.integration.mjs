@@ -215,6 +215,7 @@ test("hospital row-level security isolates tenant data", async (t) => {
         "../lib/tenant-context": tenant,
         "../lib/hospital-setup": require("./lib/hospital-setup"),
         "../lib/hospital-defaults": require("./lib/hospital-defaults"),
+        "../lib/locum-questions": require("./lib/locum-questions"),
         "../lib/hospital-setup-transfer": require("./lib/hospital-setup-transfer"),
         "../lib/scheduling-configuration-service": require("./lib/scheduling-configuration-service"),
         "../lib/mailer": { sendMail: async () => {}, portalUrl: () => "" },

@@ -30,6 +30,7 @@ test("automatic submission validates its locked unit and reports blocked configu
     const { forceSubmitUnit } = load("lib/force-submit-rota.js", {
       "../db": pool,
       "./rota-deadline-settings": {},
+      "./role-groups": { unitGroupResolver: async () => () => null },
       "./configured-assignment-batch": {
         applyValidatedAssignmentBatch: async (db, options) => {
           assert.equal(db, pool);
@@ -76,11 +77,11 @@ for (const mode of ["blocked", "dry", "valid"])
           getWindowForPeriod: async () => ({ publishIsOverdue: true }),
         },
         "../lib/force-submit-rota": {
-          roleGroupOf: () => null,
           resolveUnitNurseIds: async () => ["n1"],
         },
         "../lib/mailer": { sendMail: async (message) => mail.push(message), portalUrl: () => "" },
         "../lib/approver-recipients": { withApproverRoles: async (db, roles) => roles },
+        "../lib/role-groups": { unitGroupResolver: async () => () => null },
         "../lib/rota-job-pause": {},
         "../lib/configured-assignment-batch": {
           applyValidatedAssignmentBatch: async (db, options) => {

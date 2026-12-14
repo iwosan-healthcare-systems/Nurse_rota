@@ -8,7 +8,8 @@ const pool = require("../db");
 const { forEachHospital } = require("../lib/tenant-context");
 const { applyValidatedAssignmentBatch } = require("../lib/configured-assignment-batch");
 const { getWindowForPeriod, getUnitPeriod } = require("../lib/rota-period-dates");
-const { roleGroupOf, resolveUnitNurseIds } = require("../lib/force-submit-rota");
+const { resolveUnitNurseIds } = require("../lib/force-submit-rota");
+const { unitGroupResolver } = require("../lib/role-groups");
 const { sendMail, portalUrl } = require("../lib/mailer");
 const { withApproverRoles } = require("../lib/approver-recipients");
 const { isRotaJobPaused } = require("../lib/rota-job-pause");
@@ -26,12 +27,12 @@ function fmtPeriodDate(d) {
 const EMAIL_COPY = {
   rota_autopublished: (facility, unitLabel, periodStart) => ({
     subject: `Rota published — ${unitLabel}`,
-    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) has been published automatically at the T-14 deadline.</p>`,
+    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) has been published automatically at the publish deadline.</p>`,
     ctaPath: "/rota",
   }),
   rota_publish_deadline_missed: (facility, unitLabel, periodStart) => ({
     subject: `Action needed: rota not published — ${unitLabel}`,
-    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) hit the T-14 publish deadline still without approval, so it was <strong>not</strong> published automatically. Please review and resolve.</p>`,
+    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) hit the publish deadline still without approval, so it was <strong>not</strong> published automatically. Please review and resolve.</p>`,
     ctaPath: "/approvals",
   }),
 };
@@ -71,9 +72,10 @@ async function runAutoPublish({ simulateToday } = {}) {
        JOIN nurses n ON n.id = sa.nurse_id
       WHERE sa.status = 'cno_approved'`,
   );
+  const groupOf = await unitGroupResolver(pool);
   const seenApproved = new Set();
   for (const row of approvedUnits) {
-    const roleGroup = row.ward ? null : roleGroupOf(row.role);
+    const roleGroup = row.ward ? null : groupOf(row.role, row.facility);
     const unitKey = `${row.facility}|${row.ward ?? roleGroup ?? "unknown"}`;
     if (seenApproved.has(unitKey)) continue;
     seenApproved.add(unitKey);
@@ -136,7 +138,7 @@ async function runAutoPublish({ simulateToday } = {}) {
 
     await pool
       .query(`INSERT INTO audit_logs (actor_name, action, target) VALUES ('system', $1, $2)`, [
-        "Rota auto-published (T-14 deadline)",
+        "Rota auto-published (publish deadline)",
         `${row.facility} · ${unitLabel} · ${period.periodStart} → ${period.periodEnd} (${rowCount} cell(s))`,
       ])
       .catch(() => {});
@@ -166,7 +168,7 @@ async function runAutoPublish({ simulateToday } = {}) {
         to: email,
         subject: `Your rota is published — ${unitLabel}`,
         title: "Your rota is published",
-        bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${row.facility} (period starting ${fmtPeriodDate(period.periodStart)}) has been published automatically at the T-14 deadline. You can view your schedule now.</p>`,
+        bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${row.facility} (period starting ${fmtPeriodDate(period.periodStart)}) has been published automatically at the publish deadline. You can view your schedule now.</p>`,
         ctaText: "View My Rota",
         ctaUrl: portalUrl("/rota"),
       }).catch(() => {});
@@ -183,7 +185,7 @@ async function runAutoPublish({ simulateToday } = {}) {
   );
   const seenStuck = new Set();
   for (const row of stuckUnits) {
-    const roleGroup = row.ward ? null : roleGroupOf(row.role);
+    const roleGroup = row.ward ? null : groupOf(row.role, row.facility);
     const unitKey = `${row.facility}|${row.ward ?? roleGroup ?? "unknown"}`;
     if (seenStuck.has(unitKey) || seenApproved.has(unitKey)) continue;
     seenStuck.add(unitKey);
@@ -208,7 +210,7 @@ async function runAutoPublish({ simulateToday } = {}) {
     }
     await pool
       .query(`INSERT INTO audit_logs (actor_name, action, target) VALUES ('system', $1, $2)`, [
-        "Rota NOT auto-published — approval missing at T-14 deadline",
+        "Rota NOT auto-published — approval missing at the publish deadline",
         `${row.facility} · ${unitLabel} · ${period.periodStart} → ${period.periodEnd}`,
       ])
       .catch(() => {});

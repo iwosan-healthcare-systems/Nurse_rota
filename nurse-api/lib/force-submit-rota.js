@@ -1,20 +1,7 @@
 const pool = require("../db");
 const { applyValidatedAssignmentBatch } = require("./configured-assignment-batch");
 const { getRotaDeadlineSettings } = require("./rota-deadline-settings");
-
-// Mirrors leave-requests.js's facilityWideGroupSlug / shift-assignments.js's
-// roleGroupOf — kept as its own small copy here rather than a shared import,
-// matching this codebase's existing convention (each of those two files also
-// carries its own copy).
-function roleGroupOf(role) {
-  if (!role) return null;
-  if (/^matron$/i.test(role)) return "matron";
-  if (/^(head|coverage)\s*nurse$/i.test(role) || /^coverage\s*nurse\s*-\s*day$/i.test(role))
-    return "head";
-  if (/^porter(\s*-\s*day)?$/i.test(role)) return "porter";
-  if (/nurse\s*intern|intern\s*nurse/i.test(role)) return "intern";
-  return null;
-}
+const { unitGroupResolver } = require("./role-groups");
 
 // Resolves the candidate nurse_ids for a unit (a ward, or a facility-wide
 // role_group). For a ward, every nurse in the facility is returned — the
@@ -27,9 +14,9 @@ async function resolveUnitNurseIds({ facility, ward, roleGroup }) {
   const { rows: nurseRows } = await pool.query("SELECT id, role FROM nurses WHERE facility = $1", [
     facility,
   ]);
-  return ward
-    ? nurseRows.map((n) => n.id)
-    : nurseRows.filter((n) => roleGroupOf(n.role) === roleGroup).map((n) => n.id);
+  if (ward) return nurseRows.map((n) => n.id);
+  const groupOf = await unitGroupResolver(pool);
+  return nurseRows.filter((n) => groupOf(n.role, facility) === roleGroup).map((n) => n.id);
 }
 
 // Force-submits a draft rota unit (a ward, or a facility-wide role_group) for
@@ -129,4 +116,4 @@ async function wasRevertedToDraft({ facility, ward, roleGroup, periodStart, simu
   return now < graceEnd;
 }
 
-module.exports = { forceSubmitUnit, roleGroupOf, wasRevertedToDraft, resolveUnitNurseIds };
+module.exports = { forceSubmitUnit, wasRevertedToDraft, resolveUnitNurseIds };

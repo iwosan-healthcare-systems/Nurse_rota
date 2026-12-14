@@ -3,6 +3,7 @@ const pool = require("../db");
 const { requireCapability, checkCapability } = require("../middleware/capability");
 const { sendMail, portalUrl } = require("../lib/mailer");
 const { withApproverRoles } = require("../lib/approver-recipients");
+const { unitGroupResolver, ROLE_GROUP_LABELS } = require("../lib/role-groups");
 const { guardLegacyGeneration } = require("../lib/legacy-generation-guard");
 const { withAssignmentShiftDefinitions } = require("../lib/assignment-shift-definition");
 const { validateConfiguredEdit } = require("../lib/configured-assignment-edit");
@@ -18,25 +19,6 @@ const wrap = (fn) => (req, res, next) =>
       ? res.status(error.status ?? 409).json({ error: error.message })
       : next(error),
   );
-
-// Mirrors leave-requests.js's facilityWideGroupSlug — maps a nurse's job role
-// to the facility-wide role_group used on ward-less rota_edit_requests rows.
-function roleGroupOf(role) {
-  if (!role) return null;
-  if (/^matron$/i.test(role)) return "matron";
-  if (/^(head|coverage)\s*nurse$/i.test(role) || /^coverage\s*nurse\s*-\s*day$/i.test(role))
-    return "head";
-  if (/^porter(\s*-\s*day)?$/i.test(role)) return "porter";
-  if (/nurse\s*intern|intern\s*nurse/i.test(role)) return "intern";
-  return null;
-}
-
-const ROLE_GROUP_LABELS = {
-  matron: "Matron",
-  head: "Coverage Nurse",
-  porter: "Porter",
-  intern: "Nurse Intern",
-};
 
 function fmtPeriodDate(d) {
   return d
@@ -77,11 +59,12 @@ async function headNurseHasEditGrantForAll(req, cells) {
     [req.user.userId],
   );
 
+  const groupOf = await unitGroupResolver(pool);
   return cells.every((cell) => {
     const nurse = nurseById.get(cell.nurse_id);
     if (!nurse) return false;
     const ward = cell.ward || null;
-    const group = ward ? null : roleGroupOf(nurse.role);
+    const group = ward ? null : groupOf(nurse.role, nurse.facility);
     return grants.some(
       (g) =>
         g.facility === nurse.facility &&
@@ -924,7 +907,8 @@ router.patch(
         [nurseIdArr],
       );
       const facilities = [...new Set(nurseRows.map((n) => n.facility))];
-      const roleGroup = ward ? null : roleGroupOf(nurseRows[0]?.role);
+      const groupOf = await unitGroupResolver(pool);
+      const roleGroup = ward ? null : groupOf(nurseRows[0]?.role, nurseRows[0]?.facility);
       for (const facility of facilities) {
         pool
           .query(
@@ -956,7 +940,8 @@ router.patch(
         [nurseIdArr],
       );
       const facilities = [...new Set(nurseRows.map((n) => n.facility))];
-      const unitLabel = ward || roleGroupOf(nurseRows[0]?.role) || "rota";
+      const groupOf = await unitGroupResolver(pool);
+      const unitLabel = ward || groupOf(nurseRows[0]?.role, nurseRows[0]?.facility) || "rota";
       const periodStart = shift_date_from ?? "";
       for (const facility of facilities) {
         const facilitySlug = facility.toLowerCase().replace(/\s+/g, "_");
@@ -1022,8 +1007,11 @@ router.patch(
           );
           if (!nurseRows.length) return;
           const facilities = [...new Set(nurseRows.map((n) => n.facility))];
+          const groupOf = await unitGroupResolver(pool);
           const unitLabel =
-            ward || ROLE_GROUP_LABELS[roleGroupOf(nurseRows[0]?.role)] || "the rota";
+            ward ||
+            ROLE_GROUP_LABELS[groupOf(nurseRows[0]?.role, nurseRows[0]?.facility)] ||
+            "the rota";
           const periodLabel = fmtPeriodDate(shift_date_from);
 
           bodyHtml = `<p>The rota for <strong>${unitLabel}</strong> (${facilities.join(", ")}), period starting ${periodLabel}, ${

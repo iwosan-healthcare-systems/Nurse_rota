@@ -8,7 +8,8 @@ const cron = require("node-cron");
 const pool = require("../db");
 const { forEachHospital } = require("../lib/tenant-context");
 const { getWindowForPeriod, getUnitPeriod } = require("../lib/rota-period-dates");
-const { roleGroupOf, resolveUnitNurseIds } = require("../lib/force-submit-rota");
+const { resolveUnitNurseIds } = require("../lib/force-submit-rota");
+const { unitGroupResolver } = require("../lib/role-groups");
 const { sendMail, portalUrl } = require("../lib/mailer");
 const { activeApprovers } = require("../lib/approver-recipients");
 
@@ -67,10 +68,11 @@ async function enumerateUnits(status) {
       WHERE sa.status = $1`,
     [status],
   );
+  const groupOf = await unitGroupResolver(pool);
   const seen = new Set();
   const units = [];
   for (const row of rows) {
-    const roleGroup = row.ward ? null : roleGroupOf(row.role);
+    const roleGroup = row.ward ? null : groupOf(row.role, row.facility);
     if (!row.ward && !roleGroup) continue;
     const unitKey = `${row.facility}|${row.ward ?? roleGroup}`;
     if (seen.has(unitKey)) continue;

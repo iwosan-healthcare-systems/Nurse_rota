@@ -173,6 +173,9 @@ export function SchedulingConfigurationEditor({
         : await api.post<ConfigurationVersion>(`${base}/versions`, { configuration: config });
       load(row, row.configuration);
       await qc.invalidateQueries({ queryKey: ["scheduling-versions", facility.id] });
+      // The Rota page's groups and shift times come from these rules.
+      void qc.invalidateQueries({ queryKey: ["scheduling-role-groups"] });
+      void qc.invalidateQueries({ queryKey: ["rota-site-shifts"] });
       if (row.appliesFrom)
         toast.success(
           `Scheduling configuration saved · used for the next rota draft (${periodName(row.appliesFrom)})`,

@@ -1,6 +1,7 @@
 const { claimLocum } = require("../lib/claim-locum");
 const { locumShiftOptions } = require("../lib/locum-shift-options");
-const { readAssessment } = require("../lib/ward-assessment");
+const { readAssessment, ASSESSMENT_FIELDS } = require("../lib/ward-assessment");
+const { wardQuestions, readAnswers } = require("../lib/locum-questions");
 const router = require("express").Router();
 const pool = require("../db");
 const { requireCapability } = require("../middleware/capability");
@@ -144,11 +145,24 @@ router.post(
       req.body;
     if (!shift_date || !shift || !facility || !ward || !requested_by || !requested_by_name)
       return res.status(400).json({ error: "Missing required fields" });
-    const assessment = readAssessment(ward, req.body);
-    if (assessment.missing.length)
-      return res
-        .status(400)
-        .json({ error: "Answer every ward assessment question with a whole number" });
+    // Lagoon's original census questions, or the questions set for this ward.
+    const asked = await wardQuestions(pool, facility, ward);
+    let assessment = {
+      unitKind: null,
+      values: Object.fromEntries(ASSESSMENT_FIELDS.map((f) => [f, null])),
+    };
+    let answers = null;
+    if (asked.original) {
+      assessment = readAssessment(ward, req.body);
+      if (assessment.missing.length)
+        return res
+          .status(400)
+          .json({ error: "Answer every ward assessment question with a whole number" });
+    } else {
+      const read = readAnswers(asked.questions, req.body.assessment_answers);
+      if (read.error) return res.status(400).json({ error: read.error });
+      answers = read.answers;
+    }
 
     const options = await locumShiftOptions(pool, facility, String(shift_date).slice(0, 10));
     const option = options.shifts.find((s) => s.code === shift);
@@ -162,8 +176,9 @@ router.post(
       `INSERT INTO locum_requests
      (shift_date, shift, facility, ward, nurses_in_ward, unit_kind, icu_patients, hdu_patients,
       nicu_patients, scbu_patients, ward_patients, nurse_interns, ews_over_3,
-      requested_by, requested_by_name, nurses_needed, role_needed, shift_name, shift_starts_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
+      requested_by, requested_by_name, nurses_needed, role_needed, shift_name, shift_starts_at,
+      assessment_answers)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING *`,
       [
         shift_date,
         shift,
@@ -184,14 +199,25 @@ router.post(
         role_needed || null,
         option.name,
         option.startsAt,
+        answers && JSON.stringify(answers),
       ],
     );
     const created = rows[0];
     res.status(201).json(created);
 
+    // Whoever approves locum requests here gets both the bell and the email.
     (async () => {
-      const cnoProfiles = await activeApprovers(pool, "approve_locum", ["admin", "cno"]);
-      for (const { email } of cnoProfiles) {
+      const approvers = await activeApprovers(pool, "approve_locum", ["admin", "cno"]);
+      await pool
+        .query(
+          `INSERT INTO notification_state (user_id, notif_key, is_read)
+           SELECT unnest($1::uuid[]), $2, false
+           ON CONFLICT (user_id, notif_key) DO UPDATE SET is_read = false, updated_at = NOW()`,
+          [approvers.map((p) => p.id), `locum_review_${created.id}`],
+        )
+        .catch((err) => console.error("[locum] review bell failed:", err.message));
+      for (const { email } of approvers) {
+        if (!email) continue;
         sendMail({
           to: email,
           subject: `New locum shift request — ${created.ward}`,
@@ -270,6 +296,13 @@ router.patch(
       fields.includes("status") &&
       (updated.status === "approved" || updated.status === "declined")
     ) {
+      // Decided: clear the review bell for everyone who could have decided it.
+      pool
+        .query(
+          "UPDATE notification_state SET is_read = true, updated_at = NOW() WHERE notif_key = $1 AND NOT is_read",
+          [`locum_review_${updated.id}`],
+        )
+        .catch(() => {});
       (async () => {
         const email = await profileEmail(updated.requested_by);
         if (!email) return;

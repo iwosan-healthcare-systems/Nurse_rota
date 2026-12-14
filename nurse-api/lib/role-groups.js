@@ -1,5 +1,5 @@
-// Facility-wide scheduling groups (matron, head/coverage, porter, intern) for a
-// staff role. An activated configuration's role approvalGroup is authoritative;
+// Facility-wide scheduling groups (matron, head/coverage, porter, intern, and
+// nursing assistants ("na") where a site schedules them separately) for a staff role. An activated configuration's role approvalGroup is authoritative;
 // facilities without one keep the legacy role-name matching.
 const legacy = require("./auto-schedule.generated");
 
@@ -41,6 +41,44 @@ async function activeRoleGroups(db, date) {
   return result;
 }
 
+// How each facility's groups changed over time, newest first, so a rota period
+// is grouped by the rules it was made with: { [facility]: [{ from, roles }] }.
+async function roleGroupTimeline(db) {
+  const { rows } = await db.query(
+    "SELECT DISTINCT effective_from::text AS from FROM scheduling_policy_events ORDER BY 1",
+  );
+  const result = {};
+  for (const { from } of rows) {
+    const groups = await activeRoleGroups(db, from);
+    for (const facility of new Set([...Object.keys(result), ...Object.keys(groups)])) {
+      const entries = (result[facility] ??= []);
+      const roles = groups[facility] ?? null;
+      if (JSON.stringify(entries[0]?.roles ?? null) !== JSON.stringify(roles))
+        entries.unshift({ from, roles });
+    }
+  }
+  return result;
+}
+
+// The facility-wide group of a cell that has no ward, as (role, facility) => key.
+// The site's scheduling rules decide, then the role's name. Nursing assistants
+// normally belong to a ward, so a ward-less one is on a separate schedule.
+async function unitGroupResolver(db) {
+  const groupOf = roleGroupResolver(await activeRoleGroups(db, "9999-12-31"));
+  return (role, facility) => {
+    if (!role) return null;
+    return groupOf(role, facility) ?? (legacy.isNAType(role) ? "na" : null);
+  };
+}
+
+const ROLE_GROUP_LABELS = {
+  matron: "Matron",
+  head: "Coverage Nurse",
+  porter: "Porter",
+  intern: "Nurse Intern",
+  na: "Nursing Assistant",
+};
+
 function roleGroupResolver(groups) {
   return (role, facility) => {
     const configured = groups[facility];
@@ -52,4 +90,12 @@ function roleGroupResolver(groups) {
   };
 }
 
-module.exports = { legacyRoleGroup, snapshotRoleGroups, activeRoleGroups, roleGroupResolver };
+module.exports = {
+  legacyRoleGroup,
+  snapshotRoleGroups,
+  activeRoleGroups,
+  roleGroupTimeline,
+  roleGroupResolver,
+  unitGroupResolver,
+  ROLE_GROUP_LABELS,
+};

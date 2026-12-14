@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Plus, Trash2, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -315,10 +315,17 @@ export function HospitalSetupWizard({
   const [menu, setMenu] = useState<Record<string, string[]>>({});
   const [permissionsReviewed, setPermissionsReviewed] = useState(false);
 
-  // Edit mode: start from the hospital's saved setup.
+  const queryClient = useQueryClient();
+  // Edit mode: start from the hospital's saved setup, always read fresh when the
+  // wizard opens so changes made on System Settings since are shown (a cached
+  // copy would fill the form first and the fresh one would then be ignored).
   const saved = useQuery({
     queryKey: ["hospital-setup", editHospitalId],
     enabled: editing,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
     queryFn: () => api.get<SavedSetup>(`/hospitals/${editHospitalId}/setup`),
   });
   const [loaded, setLoaded] = useState(false);
@@ -384,10 +391,10 @@ export function HospitalSetupWizard({
     setEnabledRoles(data.roles.enabled);
   }
   useEffect(() => {
-    if (!saved.data || loaded) return;
+    if (!saved.data || !saved.isFetchedAfterMount || loaded) return;
     applySetup(saved.data);
     setLoaded(true);
-  }, [saved.data, loaded]);
+  }, [saved.data, saved.isFetchedAfterMount, loaded]);
 
   // Roles this hospital will use: chosen from the catalogue (built-in roles and
   // other hospitals' roles) or created for it. Administrator is always included.
@@ -436,7 +443,11 @@ export function HospitalSetupWizard({
   // editable here; afterwards each hospital's are independent.
   const source = useQuery({
     queryKey: ["hospital-setup-permission-source"],
-    staleTime: Infinity,
+    // Read fresh each time the wizard opens: Permissions may have changed since.
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
     queryFn: async () => {
       const [caps, menuAccess] = await Promise.all([
         api
@@ -777,6 +788,9 @@ export function HospitalSetupWizard({
         await api.put(`/hospitals/${editHospitalId}/setup`, payload());
         toast.success(`${name.trim()} saved`);
         if (editHospitalId) await importRest(editHospitalId);
+        // System Settings, Permissions and every page reading these settings
+        // show the saved values straight away.
+        void queryClient.invalidateQueries();
         onSaved?.();
       } else {
         const created = await api.post<Created>("/hospitals", payload());

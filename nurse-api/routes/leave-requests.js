@@ -13,6 +13,7 @@ const pool = require("../db");
 const { requireRole } = require("../middleware/auth");
 const { sendMail, portalUrl } = require("../lib/mailer");
 const { activeApprovers } = require("../lib/approver-recipients");
+const { unitGroupResolver } = require("../lib/role-groups");
 const {
   wouldExceedEntitlement,
   countChargeableLeaveDays,
@@ -44,18 +45,6 @@ function addDaysYmd(dateStr, n) {
   const d = new Date(String(dateStr).slice(0, 10) + "T00:00:00");
   d.setDate(d.getDate() + n);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
-// Map a nurse role string to the facility-wide group slug used in notification keys.
-// Mirrors the isMatron / isGlobalHead / isPorterType / isInternType helpers on the frontend.
-function facilityWideGroupSlug(role) {
-  if (!role) return "facility_wide";
-  if (/^matron$/i.test(role)) return "matron";
-  if (/^(head|coverage)\s*nurse$/i.test(role) || /^coverage\s*nurse\s*-\s*day$/i.test(role))
-    return "head";
-  if (/^porter(\s*-\s*day)?$/i.test(role)) return "porter";
-  if (/nurse\s*intern|intern\s*nurse/i.test(role)) return "intern";
-  return "facility_wide";
 }
 
 router.get(
@@ -859,10 +848,11 @@ router.patch(
                     WHERE ur.role IN ('head_nurse', 'admin')
                       AND p.is_active = true`,
                 );
+                const groupOf = await unitGroupResolver(pool);
                 for (const draftRow of draftRows) {
                   const unitSlug = draftRow.ward
                     ? draftRow.ward.toLowerCase().replace(/\s+/g, "_")
-                    : facilityWideGroupSlug(nurseRole);
+                    : (groupOf(nurseRole, facility) ?? "facility_wide");
                   const unitLabel = draftRow.ward ?? unitSlug;
                   // "|" separates the payload segments, same reason as
                   // notifyUnit() in auto-generate-rota.js — a plain "_" join

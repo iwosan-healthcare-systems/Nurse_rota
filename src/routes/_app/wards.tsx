@@ -3,12 +3,14 @@ import { PageHeader } from "@/components/PageHeader";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useMemo, useState } from "react";
-import { Building2, Plus, Trash2, Loader2, Pencil } from "lucide-react";
+import { Building2, ClipboardList, Plus, Trash2, Loader2, Pencil } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import { EmptyState } from "@/components/EmptyState";
 import { Modal } from "./staff";
 import { toast } from "sonner";
 import { logAudit } from "@/lib/audit";
+import type { WardQuestions } from "@/lib/locum-questions";
+import { LocumQuestionsModal } from "@/components/wards/LocumQuestionsModal";
 
 export const Route = createFileRoute("/_app/wards")({
   head: () => ({
@@ -36,7 +38,7 @@ type Ward = {
   facility: string | null;
   /** From the site's scheduling rules; null when the site has no saved rules yet. */
   staffing: StaffingLine[] | null;
-};
+} & WardQuestions;
 // A ward's minimum staff on duty for one shift, across the week (GET /wards).
 type StaffingLine = {
   code: string;
@@ -62,6 +64,7 @@ function WardsPage() {
   const qc = useQueryClient();
   const [showAdd, setShowAdd] = useState(false);
   const [editingWard, setEditingWard] = useState<Ward | null>(null);
+  const [questionsWard, setQuestionsWard] = useState<Ward | null>(null);
 
   const isMultiFacility = isAdmin || activeRole === "cno" || activeRole === "hr_admin";
   const defaultFacility = nurseFacility && !isMultiFacility ? nurseFacility : "";
@@ -222,6 +225,7 @@ function WardsPage() {
               canManage={canManageWards}
               showSchedulingLink={isAdmin}
               onEdit={() => setEditingWard(w)}
+              onQuestions={() => setQuestionsWard(w)}
               onDelete={() => del(w)}
             />
           ))}
@@ -229,6 +233,14 @@ function WardsPage() {
       )}
 
       {showAdd && <AddWardModal facility={selectedFacility} onClose={() => setShowAdd(false)} />}
+      {questionsWard && (
+        <LocumQuestionsModal
+          ward={questionsWard}
+          wards={wards}
+          onClose={() => setQuestionsWard(null)}
+          onSaved={() => refreshWardQueries(qc)}
+        />
+      )}
       {editingWard && (
         <EditWardModal
           ward={editingWard}
@@ -250,6 +262,7 @@ function WardCard({
   canManage,
   showSchedulingLink,
   onEdit,
+  onQuestions,
   onDelete,
 }: {
   ward: Ward;
@@ -257,6 +270,7 @@ function WardCard({
   canManage: boolean;
   showSchedulingLink: boolean;
   onEdit: () => void;
+  onQuestions: () => void;
   onDelete: () => void;
 }) {
   return (
@@ -314,7 +328,7 @@ function WardCard({
                   {s.name} <span className="text-muted-foreground">({s.code})</span>
                 </span>
                 <span className="text-xs font-semibold tabular-nums whitespace-nowrap">
-                  {staffCount(s.nurse)}N · {staffCount(s.na)}NA
+                  {staffCount(s.nurse)}N{s.na.max > 0 && ` · ${staffCount(s.na)}NA`}
                 </span>
               </li>
             ))}
@@ -333,6 +347,26 @@ function WardCard({
               Scheduling → Ward requirements
             </Link>
           </p>
+        )}
+      </div>
+      <div className="mt-4 flex items-center justify-between gap-2 border-t pt-3">
+        <p className="min-w-0 text-xs text-muted-foreground">
+          <span className="font-medium text-foreground">Locum questions:</span>{" "}
+          {w.locum_questions?.length
+            ? `${w.locum_questions.length} set for this ward`
+            : w.original_locum_questions
+              ? "standard questions"
+              : "none"}
+        </p>
+        {canManage && (
+          <button
+            type="button"
+            onClick={onQuestions}
+            aria-label={`Set locum questions for ${w.name}`}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium hover:bg-muted"
+          >
+            <ClipboardList className="h-3.5 w-3.5" /> Set questions
+          </button>
         )}
       </div>
     </div>

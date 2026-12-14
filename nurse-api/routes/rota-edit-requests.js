@@ -5,6 +5,7 @@ const { getWindowForPeriod } = require("../lib/rota-period-dates");
 const { wasRevertedToDraft, resolveUnitNurseIds } = require("../lib/force-submit-rota");
 const { sendMail, portalUrl } = require("../lib/mailer");
 const { activeApprovers } = require("../lib/approver-recipients");
+const { ROLE_GROUP_LABELS } = require("../lib/role-groups");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
 async function notify(userId, notifKey) {
@@ -25,14 +26,6 @@ async function profileEmail(userId) {
   return rows[0]?.email ?? null;
 }
 
-// Mirrors FW_LABELS on the frontend (approvals.tsx/rota.tsx) — kept as its
-// own small copy here, matching this codebase's existing convention.
-const ROLE_GROUP_LABELS = {
-  matron: "Matron",
-  head: "Coverage Nurse",
-  porter: "Porter",
-  intern: "Nurse Intern",
-};
 function unitLabel(row) {
   return row.ward ?? ROLE_GROUP_LABELS[row.role_group] ?? row.role_group ?? "the rota";
 }

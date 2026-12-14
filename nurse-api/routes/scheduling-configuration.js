@@ -5,7 +5,7 @@ const {
   createSchedulingConfigurationService,
   ConfigurationError,
 } = require("../lib/scheduling-configuration-service");
-const { activeRoleGroups } = require("../lib/role-groups");
+const { activeRoleGroups, roleGroupTimeline } = require("../lib/role-groups");
 const { validDate } = require("../lib/configured-scheduler");
 const service = createSchedulingConfigurationService(pool);
 const view = () =>
@@ -32,7 +32,10 @@ router.get(
   wrap(async (req) => {
     const date = req.query.date;
     if (!validDate(date)) throw new ConfigurationError(400, "Use a valid date");
-    return { facilities: await activeRoleGroups(pool, date) };
+    return {
+      facilities: await activeRoleGroups(pool, date),
+      timeline: await roleGroupTimeline(pool),
+    };
   }),
 );
 // Whether saved rules apply to a facility's rota period (Rota page generation).

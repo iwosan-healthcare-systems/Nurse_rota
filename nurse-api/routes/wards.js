@@ -2,6 +2,8 @@ const router = require("express").Router();
 const pool = require("../db");
 const { requireCapability } = require("../middleware/capability");
 const { removeWardFromRules, staffingSummary, syncWardMinimums } = require("../lib/ward-staffing");
+const { cleanQuestions } = require("../lib/locum-questions");
+const { usesLagoonDefaults } = require("../lib/hospital-defaults");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
 router.get(
@@ -33,6 +35,10 @@ router.get(
       rows.map((w) => ({
         ...w,
         staffing: bySite.has(w.facility) ? staffingSummary(bySite.get(w.facility), w.id) : null,
+        // Wards without their own locum questions ask Lagoon's original ones at
+        // Lagoon, and none elsewhere.
+        original_locum_questions: !w.locum_questions && usesLagoonDefaults(w.hospital_id),
+        original_questions_available: usesLagoonDefaults(w.hospital_id),
       })),
     );
   }),
@@ -64,11 +70,17 @@ router.patch(
   "/:id",
   requireCapability("manage_wards", ["admin", "cno"]),
   wrap(async (req, res) => {
-    const allowed = ["name", "facility", "locum_eligible"];
+    const allowed = ["name", "facility", "locum_eligible", "locum_questions"];
     const fields = Object.keys(req.body ?? {}).filter((k) => allowed.includes(k));
     if (!fields.length) return res.status(400).json({ error: "No valid fields to update" });
     if (fields.includes("name") && !(typeof req.body.name === "string" && req.body.name.trim()))
       return res.status(400).json({ error: "Name is required" });
+    let questions = null;
+    try {
+      questions = cleanQuestions(req.body.locum_questions);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -86,7 +98,9 @@ router.patch(
           ? req.body.name.trim()
           : f === "facility"
             ? req.body.facility || null
-            : req.body[f],
+            : f === "locum_questions"
+              ? questions && JSON.stringify(questions)
+              : req.body[f],
       );
       const moving =
         fields.includes("facility") &&

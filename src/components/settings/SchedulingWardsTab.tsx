@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
+  assistantsSeparate,
   WEEKDAYS,
   setRequirement,
   type SchedulingConfiguration,
@@ -38,6 +39,10 @@ export function SchedulingWardsTab({
       </div>
     );
   const ward = wards.find((w) => w.id === wardId) ?? wards[0];
+  // Assistants on a separate schedule are not part of any ward's rota. Their saved
+  // ward settings are kept, hidden, for switching back.
+  const separate = assistantsSeparate(config);
+  const categories = separate ? (["nurse"] as const) : (["nurse", "na"] as const);
   const policy = config.wardPolicies.find((w) => w.wardId === ward.id);
   const weekly = config.patterns.filter((p) => p.kind === "weekly");
   const setPolicy = (patch: Partial<WardPolicy>) =>
@@ -70,7 +75,7 @@ export function SchedulingWardsTab({
   const hiddenShifts = config.shifts.length - shifts.length;
   const total = (wid: string) =>
     config.requirements
-      .filter((r) => r.wardId === wid && r.weekday === 1)
+      .filter((r) => r.wardId === wid && r.weekday === 1 && !(separate && r.category === "na"))
       .reduce((n, r) => n + r.minimum, 0);
 
   return (
@@ -81,6 +86,12 @@ export function SchedulingWardsTab({
           needs on each shift. Shortfalls never stop a rota; they are listed in Approvals and on
           printouts.
         </p>
+        {separate && (
+          <p>
+            Nursing assistants are on a separate schedule (Staff roles), so wards here list nurses
+            only.
+          </p>
+        )}
       </TabIntro>
 
       <div className="flex flex-wrap gap-2" role="tablist" aria-label="Ward">
@@ -153,21 +164,23 @@ export function SchedulingWardsTab({
                     ["patternId", "Nurses' pattern"],
                     ["naPatternId", "Nursing assistants' pattern"],
                   ] as const
-                ).map(([key, label]) => (
-                  <Field key={key} label={label}>
-                    <select
-                      className={inputClass}
-                      value={policy[key]}
-                      onChange={(e) => setPolicy({ [key]: e.target.value })}
-                    >
-                      {config.patterns.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                ))}
+                )
+                  .filter(([key]) => !(separate && key === "naPatternId"))
+                  .map(([key, label]) => (
+                    <Field key={key} label={label}>
+                      <select
+                        className={inputClass}
+                        value={policy[key]}
+                        onChange={(e) => setPolicy({ [key]: e.target.value })}
+                      >
+                        {config.patterns.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  ))}
               </div>
             )}
             {weekly.length === 0 && !policy.fixedWeeklyPatternId && (
@@ -252,7 +265,7 @@ export function SchedulingWardsTab({
             </thead>
             <tbody>
               {shifts.flatMap((s) =>
-                (["nurse", "na"] as const).map((category) => {
+                categories.map((category) => {
                   const days = [1, 2, 3, 4, 5, 6, 7].map((d) => requirement(s.code, category, d));
                   const same = days.every(
                     (r) => r.minimum === days[0].minimum && r.maximum === days[0].maximum,

@@ -1,7 +1,12 @@
 import { useState } from "react";
 import { Lock, Plus, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { SchedulingConfiguration, SchedulingRole } from "@/lib/scheduling-configuration";
+import {
+  assistantsSeparate,
+  setAssistantsSeparate,
+  type SchedulingConfiguration,
+  type SchedulingRole,
+} from "@/lib/scheduling-configuration";
 import {
   ChoiceButtons,
   ExpandableCard,
@@ -27,6 +32,7 @@ const GROUPS: Record<SchedulingRole["approvalGroup"], string> = {
   matron: "Matrons",
   porter: "Porters",
   intern: "Interns",
+  na: "Nursing assistants",
 };
 const LEGACY: Record<Exclude<SchedulingRole["specialRule"], "none">, string> = {
   legacy_coverage_v1: "Lagoon's original coverage rotation",
@@ -177,8 +183,12 @@ export function SchedulingRolesTab({
                   editRole(r.id, {
                     scope,
                     ...(scope === "facility"
-                      ? { useWardPattern: false, category: "none" as const }
-                      : {}),
+                      ? r.category === "na"
+                        ? { useWardPattern: false, approvalGroup: "na" as const }
+                        : { useWardPattern: false, category: "none" as const }
+                      : r.approvalGroup === "na"
+                        ? { approvalGroup: "ward" as const }
+                        : {}),
                   })
                 }
               />
@@ -389,6 +399,34 @@ export function SchedulingRolesTab({
           <Button variant="outline" onClick={() => onChange(editableCoverage)}>
             Use editable coverage settings
           </Button>
+        </div>
+      )}
+      {config.roles.some((r) => r.category === "na") && (
+        <div className="space-y-3 rounded-xl border bg-card p-4">
+          <div>
+            <h3 className="font-semibold">Nursing assistants' schedule</h3>
+            <p className="text-sm text-muted-foreground">
+              Applies to every nursing assistant role at this site, from the next rota draft.
+            </p>
+          </div>
+          <ChoiceButtons
+            value={assistantsSeparate(config) ? "separate" : "ward"}
+            options={[
+              {
+                value: "ward",
+                label: "Tied to their ward",
+                description:
+                  "On their ward's rota with its nurses, approved together and counted in its minimum staffing.",
+              },
+              {
+                value: "separate",
+                label: "Separate schedule",
+                description:
+                  "One nursing assistants' rota for the whole site, generated and approved on its own. Wards are not checked for assistants.",
+              },
+            ]}
+            onChange={(v) => onChange(setAssistantsSeparate(config, v === "separate"))}
+          />
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2">

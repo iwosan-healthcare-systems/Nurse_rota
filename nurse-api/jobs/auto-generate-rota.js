@@ -145,7 +145,7 @@ async function runAutoGenerate({ simulateToday } = {}) {
     }
 
     // Facility-wide role groups.
-    for (const key of ["matron", "head", "porter", "intern"]) {
+    for (const key of ["matron", "head", "porter", "intern", "na"]) {
       const groupNurses = facilityNurses.filter((n) => groupOf(n.role, facility) === key);
       if (!groupNurses.length) continue;
       await generateUnit({

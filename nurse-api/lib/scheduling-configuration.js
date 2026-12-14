@@ -199,7 +199,11 @@ function validateConfiguration(config, wards = []) {
         add(`${p}.patternId`, "Pattern uses a shift not allowed for this role");
     oneOf(r.category, ["nurse", "na", "none"], `${p}.category`);
     oneOf(r.scope, ["ward", "facility"], `${p}.scope`);
-    oneOf(r.approvalGroup, ["ward", "head", "matron", "porter", "intern"], `${p}.approvalGroup`);
+    oneOf(
+      r.approvalGroup,
+      ["ward", "head", "matron", "porter", "intern", "na"],
+      `${p}.approvalGroup`,
+    );
     oneOf(
       r.specialRule,
       ["none", "legacy_coverage_v1", "legacy_intern_v1", "legacy_porter_v1"],

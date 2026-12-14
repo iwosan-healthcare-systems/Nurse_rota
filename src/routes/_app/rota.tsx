@@ -8,9 +8,11 @@ import {
   type ScheduledShift,
 } from "@/lib/assignment-shift-definition";
 import { PageHeader } from "@/components/PageHeader";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { daysBeforeNote, useRotaDeadlines } from "@/lib/rota-deadlines";
 import { addDaysYmd, rotaPeriodLabel, rotaToday } from "@/lib/rota-window";
+import { legendShifts, type LegendShift, type SiteRules } from "@/lib/shift-legend";
 import { fetchRotaPeriod, useRotaPeriod } from "@/lib/use-current-rota-period";
 import { logAudit } from "@/lib/audit";
 import { NURSE_TIER_ROLES } from "@/lib/auth-context";
@@ -53,7 +55,7 @@ import {
   type LeaveInput,
   type ExtraShift,
 } from "@/lib/auto-schedule";
-import { isGlobalHead, isInternType, isMatron, isPorterType } from "@/lib/role-groups";
+import { roleGroupOf, ROLE_GROUPS, ROLE_GROUP_LABELS, type RoleGroup } from "@/lib/role-groups";
 import {
   CATEGORY_LABELS,
   LOCATION_SWITCH_LABELS,
@@ -302,7 +304,7 @@ type GenForm = {
   ward: string;
 };
 
-type FacilityWideGroup = "matron" | "head" | "porter" | "intern";
+type FacilityWideGroup = RoleGroup;
 
 function RotaPage() {
   const FACILITIES = useHospitalFacilities();
@@ -319,6 +321,7 @@ function RotaPage() {
     canViewGenderMixWarning,
     approverName,
   } = useAuth();
+  const deadlines = useRotaDeadlines();
   // Who approves rotas and grants edit access at this hospital (e.g. "CNO").
   const rotaApprover = approverName("approve_rota");
   const editAccessApprover = approverName("grant_rota_edit_access");
@@ -484,22 +487,13 @@ function RotaPage() {
         scopedNurses = scopedNurses.filter((n) =>
           n.ward ? parseWards(n.ward).includes(wardName) : false,
         );
-      } else if (targetWardSlug === "matron") {
-        scopedNurses = scopedNurses.filter((n) => isMatron(n.role, n.facility));
-      } else if (targetWardSlug === "head") {
-        scopedNurses = scopedNurses.filter((n) => isGlobalHead(n.role, n.facility));
-      } else if (targetWardSlug === "porter") {
-        scopedNurses = scopedNurses.filter((n) => isPorterType(n.role, n.facility));
-      } else if (targetWardSlug === "intern") {
-        scopedNurses = scopedNurses.filter((n) => isInternType(n.role, n.facility));
       } else {
-        scopedNurses = scopedNurses.filter(
-          (n) =>
-            isMatron(n.role, n.facility) ||
-            isGlobalHead(n.role, n.facility) ||
-            isPorterType(n.role, n.facility) ||
-            isInternType(n.role, n.facility),
-        );
+        // An unrecognised target (older alerts) covers every facility-wide group.
+        const target = ROLE_GROUPS.find((g) => g === targetWardSlug);
+        scopedNurses = scopedNurses.filter((n) => {
+          const group = groupOf(n.role, n.facility);
+          return target ? group === target : group !== null;
+        });
       }
       await api.post("/shift-assignments/reapply-leave", {
         nurse_ids: scopedNurses.map((n) => n.id),
@@ -554,6 +548,19 @@ function RotaPage() {
     if (period) return new Date(period.end + "T00:00:00");
     return new Date(startDate.getFullYear(), startDate.getMonth() + 1, 0);
   }, [period, startDate]);
+  // Facility-wide groups as they were for this period (see role-groups.ts).
+  const periodStart = ymd(startDate);
+  const groupOf = useCallback(
+    (role: string, facility?: string | null) => roleGroupOf(role, facility, periodStart),
+    [periodStart],
+  );
+  // Staff whose ward is not shown: facility-wide groups other than interns,
+  // who rotate between wards.
+  const hidesWard = useCallback(
+    (n: { role: string; facility?: string | null }) =>
+      ![null, "intern"].includes(groupOf(n.role, n.facility)),
+    [groupOf],
+  );
   const periodDays = Math.round((endDate.getTime() - startDate.getTime()) / 86_400_000) + 1;
   const periodLabel = rotaPeriodLabel(ymd(startDate), ymd(endDate));
   // Month periods also show their dates; other periods' labels already do.
@@ -836,11 +843,11 @@ function RotaPage() {
   const internsAreScheduled = useMemo(() => {
     const facilityInternIds = new Set(
       nurses
-        .filter((n) => isInternType(n.role, n.facility) && n.facility === effectiveFacility)
+        .filter((n) => groupOf(n.role, n.facility) === "intern" && n.facility === effectiveFacility)
         .map((n) => n.id),
     );
     return assignments.some((a) => facilityInternIds.has(a.nurse_id) && a.status !== "draft");
-  }, [assignments, nurses, effectiveFacility]);
+  }, [groupOf, assignments, nurses, effectiveFacility]);
 
   // Unique role values for the dropdown — exclude facility-wide groups (Matron, Coverage Nurse,
   // Porter, Nurse Intern) since those are filtered via their own cards, not the role dropdown.
@@ -851,26 +858,23 @@ function RotaPage() {
     return [
       ...new Set(
         scoped
-          .filter(
-            (n) =>
-              !isGlobalHead(n.role, n.facility) &&
-              !isMatron(n.role, n.facility) &&
-              !isPorterType(n.role, n.facility) &&
-              !isInternType(n.role, n.facility),
-          )
+          .filter((n) => !groupOf(n.role, n.facility))
           .map((n) => n.role)
           .filter(Boolean),
       ),
     ].sort();
-  }, [nurses, effectiveFacility]);
+  }, [groupOf, nurses, effectiveFacility]);
 
   // View: nurses filtered by toolbar selects + search
   // For nurse role: derive which ward this user belongs to so we can lock the view.
   // All ward-specific nurse-tier roles are locked to their primary ward (not just "nurse").
   // Porter and other facility-wide roles have ward=null, so lockedWard stays null for them.
+  // Nursing assistants on a separate schedule are not locked to their home ward.
+  const ownRecord =
+    isNurseTier && nurseId ? [...nurses, ...leftStaff].find((n) => n.id === nurseId) : undefined;
   const lockedWard =
-    isNurseTier && nurseId
-      ? ([...nurses, ...leftStaff].find((n) => n.id === nurseId)?.ward?.split("|")[0] ?? null)
+    ownRecord && groupOf(ownRecord.role, ownRecord.facility) !== "na"
+      ? (ownRecord.ward?.split("|")[0] ?? null)
       : null;
 
   const filteredNurses = useMemo(() => {
@@ -880,33 +884,15 @@ function RotaPage() {
     if (lockedWard) {
       // Nurse viewing their own ward: include facility-wide roles so they see
       // matrons, coverage nurses and porters that appear in their ward's schedule.
-      list = list.filter(
-        (n) =>
-          isGlobalHead(n.role, n.facility) ||
-          isMatron(n.role, n.facility) ||
-          isPorterType(n.role, n.facility) ||
-          parseWards(n.ward).includes(lockedWard),
-      );
+      list = list.filter((n) => hidesWard(n) || parseWards(n.ward).includes(lockedWard));
     } else if (selectedWard) {
       // Manager clicked a ward chip: strict ward-only. Exclude all facility-wide roles.
       list = list.filter(
-        (n) =>
-          !isGlobalHead(n.role, n.facility) &&
-          !isMatron(n.role, n.facility) &&
-          !isPorterType(n.role, n.facility) &&
-          !isInternType(n.role, n.facility) &&
-          parseWards(n.ward).includes(selectedWard),
+        (n) => !groupOf(n.role, n.facility) && parseWards(n.ward).includes(selectedWard),
       );
     } else if (selectedFacilityWide) {
       // Manager clicked a facility-wide card: show only that role group.
-      if (selectedFacilityWide === "matron")
-        list = list.filter((n) => isMatron(n.role, n.facility));
-      else if (selectedFacilityWide === "head")
-        list = list.filter((n) => isGlobalHead(n.role, n.facility));
-      else if (selectedFacilityWide === "porter")
-        list = list.filter((n) => isPorterType(n.role, n.facility));
-      else if (selectedFacilityWide === "intern")
-        list = list.filter((n) => isInternType(n.role, n.facility));
+      list = list.filter((n) => groupOf(n.role, n.facility) === selectedFacilityWide);
     }
     // else: no selection → all nurses in facility (separated visually in the grid)
 
@@ -918,6 +904,8 @@ function RotaPage() {
     if (myOnly && nurseId) list = list.filter((n) => n.id === nurseId);
     return list;
   }, [
+    groupOf,
+    hidesWard,
     nurses,
     effectiveFacility,
     lockedWard,
@@ -941,8 +929,7 @@ function RotaPage() {
       cells.set(a.shift_date.slice(0, 10), a);
       byNurse.set(a.nurse_id, cells);
     }
-    const facilityWide = (role: string) =>
-      isGlobalHead(role) || isMatron(role) || isPorterType(role) || isInternType(role);
+    const facilityWide = (role: string) => groupOf(role) !== null;
     const q = searchQuery.toLowerCase().trim();
     return [...byNurse].flatMap(([id, cells]) => {
       const nurse = nurses.find((n) => n.id === id);
@@ -950,23 +937,14 @@ function RotaPage() {
       const ward = [...cells.values()][0]?.ward ?? null;
       if (lockedWard && ward !== lockedWard && (ward || !facilityWide(nurse.role))) return [];
       if (selectedWard && (ward !== selectedWard || facilityWide(nurse.role))) return [];
-      if (selectedFacilityWide) {
-        const inGroup =
-          selectedFacilityWide === "matron"
-            ? isMatron(nurse.role)
-            : selectedFacilityWide === "head"
-              ? isGlobalHead(nurse.role)
-              : selectedFacilityWide === "porter"
-                ? isPorterType(nurse.role)
-                : selectedFacilityWide === "intern" && isInternType(nurse.role);
-        if (!inGroup) return [];
-      }
+      if (selectedFacilityWide && groupOf(nurse.role) !== selectedFacilityWide) return [];
       if (selectedRole && nurse.role !== selectedRole) return [];
       if (q && !nurse.name.toLowerCase().includes(q)) return [];
       if (myOnly && nurse.id !== nurseId) return [];
       return [{ nurse, ward, cells }];
     });
   }, [
+    groupOf,
     visitingAssignments,
     nurses,
     effectiveFacility,
@@ -1144,13 +1122,7 @@ function RotaPage() {
     for (const n of nurses) {
       if (effectiveFacility && n.facility !== effectiveFacility) continue;
       const primaryWard = n.ward?.split("|")[0];
-      if (
-        primaryWard &&
-        !isGlobalHead(n.role, n.facility) &&
-        !isMatron(n.role, n.facility) &&
-        !isPorterType(n.role, n.facility) &&
-        !isInternType(n.role, n.facility)
-      ) {
+      if (primaryWard && !groupOf(n.role, n.facility)) {
         nurseWardMap.set(n.id, primaryWard);
       }
     }
@@ -1172,7 +1144,7 @@ function RotaPage() {
       else map.set(w.name, "draft");
     }
     return map;
-  }, [facilityFilteredWards, assignments, nurses, effectiveFacility]);
+  }, [groupOf, facilityFilteredWards, assignments, nurses, effectiveFacility]);
 
   // First date each active staff member still needs shifts from this period:
   // the day after their last shift (never before today), or today / the period
@@ -1241,14 +1213,19 @@ function RotaPage() {
     return nurses.filter(
       (n) =>
         n.facility === effectiveFacility &&
-        !isGlobalHead(n.role, n.facility) &&
-        !isMatron(n.role, n.facility) &&
-        !isPorterType(n.role, n.facility) &&
-        !isInternType(n.role, n.facility) &&
+        !groupOf(n.role, n.facility) &&
         parseWards(n.ward)[0] === selectedWard &&
         !assignedIds.has(n.id),
     );
-  }, [selectedWard, canScheduleNewStaff, isLoading, scheduledIds, nurses, effectiveFacility]);
+  }, [
+    groupOf,
+    selectedWard,
+    canScheduleNewStaff,
+    isLoading,
+    scheduledIds,
+    nurses,
+    effectiveFacility,
+  ]);
 
   // Nurses in the selected ward who have draft-only assignments. In published
   // units these can be published directly; in submitted/CNO-approved units they
@@ -1258,14 +1235,11 @@ function RotaPage() {
     return nurses.filter(
       (n) =>
         n.facility === effectiveFacility &&
-        !isGlobalHead(n.role, n.facility) &&
-        !isMatron(n.role, n.facility) &&
-        !isPorterType(n.role, n.facility) &&
-        !isInternType(n.role, n.facility) &&
+        !groupOf(n.role, n.facility) &&
         parseWards(n.ward)[0] === selectedWard &&
         draftTailIds.has(n.id),
     );
-  }, [selectedWard, draftTailIds, nurses, effectiveFacility]);
+  }, [groupOf, selectedWard, draftTailIds, nurses, effectiveFacility]);
 
   // Facility-wide role cards: Matron, Coverage Nurse, Porter, Nurse Intern.
   // Each card has a stable key and a count of staff in that group.
@@ -1273,17 +1247,12 @@ function RotaPage() {
     const scoped = effectiveFacility
       ? nurses.filter((n) => n.facility === effectiveFacility)
       : nurses;
-    const groups: { key: FacilityWideGroup; label: string; count: number }[] = [];
-    const matronCount = scoped.filter((n) => isMatron(n.role, n.facility)).length;
-    const headCount = scoped.filter((n) => isGlobalHead(n.role, n.facility)).length;
-    const porterCount = scoped.filter((n) => isPorterType(n.role, n.facility)).length;
-    const internCount = scoped.filter((n) => isInternType(n.role, n.facility)).length;
-    if (matronCount > 0) groups.push({ key: "matron", label: "Matron", count: matronCount });
-    if (headCount > 0) groups.push({ key: "head", label: "Coverage Nurse", count: headCount });
-    if (porterCount > 0) groups.push({ key: "porter", label: "Porter", count: porterCount });
-    if (internCount > 0) groups.push({ key: "intern", label: "Nurse Intern", count: internCount });
-    return groups;
-  }, [nurses, effectiveFacility]);
+    return ROLE_GROUPS.map((key) => ({
+      key,
+      label: ROLE_GROUP_LABELS[key],
+      count: scoped.filter((n) => groupOf(n.role, n.facility) === key).length,
+    })).filter((group) => group.count > 0);
+  }, [groupOf, nurses, effectiveFacility]);
 
   // Dominant assignment status per facility-wide group for the current period.
   const facilityWideStatusMap = useMemo(() => {
@@ -1292,16 +1261,15 @@ function RotaPage() {
       head: [],
       porter: [],
       intern: [],
+      na: [],
     };
     const nurseById = new Map(nurses.map((n) => [n.id, n]));
     for (const a of assignments) {
       const nurse = nurseById.get(a.nurse_id);
       if (!nurse) continue;
       if (effectiveFacility && nurse.facility !== effectiveFacility) continue;
-      if (isMatron(nurse.role, nurse.facility)) statuses.matron.push(a.status);
-      else if (isGlobalHead(nurse.role, nurse.facility)) statuses.head.push(a.status);
-      else if (isPorterType(nurse.role, nurse.facility)) statuses.porter.push(a.status);
-      else if (isInternType(nurse.role, nurse.facility)) statuses.intern.push(a.status);
+      const group = groupOf(nurse.role, nurse.facility);
+      if (group) statuses[group].push(a.status);
     }
     const dominant = (s: string[]): string => {
       if (!s.length) return "none";
@@ -1310,13 +1278,11 @@ function RotaPage() {
       if (s.includes("submitted")) return "submitted";
       return "draft";
     };
-    return {
-      matron: dominant(statuses.matron),
-      head: dominant(statuses.head),
-      porter: dominant(statuses.porter),
-      intern: dominant(statuses.intern),
-    } as Record<FacilityWideGroup, string>;
-  }, [assignments, nurses, effectiveFacility]);
+    return Object.fromEntries(ROLE_GROUPS.map((key) => [key, dominant(statuses[key])])) as Record<
+      FacilityWideGroup,
+      string
+    >;
+  }, [groupOf, assignments, nurses, effectiveFacility]);
 
   // Per-group: facility-wide nurses who have zero assignments but belong to a
   // group/window that already has a rota context. This covers existing groups
@@ -1327,14 +1293,10 @@ function RotaPage() {
       return new Map<FacilityWideGroup, typeof nurses>();
     const assignedIds = scheduledIds;
     const fac = nurses.filter((n) => n.facility === effectiveFacility);
-    const getGroup = (key: FacilityWideGroup) => {
-      if (key === "matron") return fac.filter((n) => isMatron(n.role, n.facility));
-      if (key === "head") return fac.filter((n) => isGlobalHead(n.role, n.facility));
-      if (key === "porter") return fac.filter((n) => isPorterType(n.role, n.facility));
-      return fac.filter((n) => isInternType(n.role, n.facility));
-    };
+    const getGroup = (key: FacilityWideGroup) =>
+      fac.filter((n) => groupOf(n.role, n.facility) === key);
     const result = new Map<FacilityWideGroup, typeof nurses>();
-    for (const key of ["matron", "head", "porter", "intern"] as FacilityWideGroup[]) {
+    for (const key of ROLE_GROUPS) {
       if (facilityWideStatusMap[key] !== "none" || facilityHasCurrentSchedule) {
         const unscheduled = getGroup(key).filter((n) => !assignedIds.has(n.id));
         if (unscheduled.length) result.set(key, unscheduled);
@@ -1342,6 +1304,7 @@ function RotaPage() {
     }
     return result;
   }, [
+    groupOf,
     canScheduleNewStaff,
     effectiveFacility,
     scheduledIds,
@@ -1357,21 +1320,51 @@ function RotaPage() {
     if (!canScheduleNewStaff || !effectiveFacility)
       return new Map<FacilityWideGroup, typeof nurses>();
     const fac = nurses.filter((n) => n.facility === effectiveFacility);
-    const getGroup = (key: FacilityWideGroup) => {
-      if (key === "matron") return fac.filter((n) => isMatron(n.role, n.facility));
-      if (key === "head") return fac.filter((n) => isGlobalHead(n.role, n.facility));
-      if (key === "porter") return fac.filter((n) => isPorterType(n.role, n.facility));
-      return fac.filter((n) => isInternType(n.role, n.facility));
-    };
+    const getGroup = (key: FacilityWideGroup) =>
+      fac.filter((n) => groupOf(n.role, n.facility) === key);
     const result = new Map<FacilityWideGroup, typeof nurses>();
-    for (const key of ["matron", "head", "porter", "intern"] as FacilityWideGroup[]) {
+    for (const key of ROLE_GROUPS) {
       if (facilityWideStatusMap[key] !== "none") {
         const draftOnly = getGroup(key).filter((n) => draftTailIds.has(n.id));
         if (draftOnly.length) result.set(key, draftOnly);
       }
     }
     return result;
-  }, [canScheduleNewStaff, effectiveFacility, draftTailIds, nurses, facilityWideStatusMap]);
+  }, [
+    groupOf,
+    canScheduleNewStaff,
+    effectiveFacility,
+    draftTailIds,
+    nurses,
+    facilityWideStatusMap,
+  ]);
+
+  // Shift legend: the codes, names and times each displayed site has set.
+  const siteShifts = useQueries({
+    queries: (effectiveFacility ? [effectiveFacility] : FACILITIES).map((facility) => ({
+      queryKey: ["rota-site-shifts", facility, periodStart],
+      staleTime: 5 * 60 * 1000,
+      queryFn: async (): Promise<SiteRules> => ({
+        facility,
+        ...(await api.get<Omit<SiteRules, "facility">>(
+          `/scheduling/rota-rules?facility=${encodeURIComponent(facility)}&date=${periodStart}`,
+        )),
+      }),
+    })),
+    combine: (results) => results.flatMap((r) => (r.data ? [r.data] : [])),
+  });
+  const legend = useMemo(() => {
+    const facilityById = new Map([...nurses, ...leftStaff].map((n) => [n.id, n.facility]));
+    return legendShifts(
+      siteShifts,
+      assignments.flatMap((a) => {
+        const facility = facilityById.get(a.nurse_id);
+        return facility && a.scheduled_shift
+          ? [{ ...a.scheduled_shift, facility, saved: a.scheduled_shift.source === "saved_run" }]
+          : [];
+      }),
+    );
+  }, [siteShifts, assignments, nurses, leftStaff]);
 
   // ── Actions ───────────────────────────────────────────────────────────────
   function openGenDialog() {
@@ -1476,13 +1469,7 @@ function RotaPage() {
     // Ward nurses: regular nurses + NAs + NA-Day + senior nurses for the selected ward.
     // Facility-wide roles (matrons, coverage nurses, porters, interns) are now scheduled
     // independently via their own cards — never included in a ward run.
-    let wardNurses = facilityNurses.filter(
-      (n) =>
-        !isGlobalHead(n.role, n.facility) &&
-        !isMatron(n.role, n.facility) &&
-        !isInternType(n.role, n.facility) &&
-        !isPorterType(n.role, n.facility),
-    );
+    let wardNurses = facilityNurses.filter((n) => !groupOf(n.role, n.facility));
     wardNurses = wardNurses.filter((n) => parseWards(n.ward)[0] === genForm.ward);
 
     if (!wardNurses.length) {
@@ -1672,14 +1659,7 @@ function RotaPage() {
       const facilityNurseList = nurses.filter((n) => n.facility === effectiveFacility);
       // Clear ward nurses + NA-Day for this ward; facility-wide cards clear themselves.
       const wardNurseIds = facilityNurseList
-        .filter(
-          (n) =>
-            !isGlobalHead(n.role, n.facility) &&
-            !isMatron(n.role, n.facility) &&
-            !isPorterType(n.role, n.facility) &&
-            !isInternType(n.role, n.facility) &&
-            parseWards(n.ward)[0] === selectedWard,
-        )
+        .filter((n) => !groupOf(n.role, n.facility) && parseWards(n.ward)[0] === selectedWard)
         .map((n) => n.id);
 
       const BATCH = 200;
@@ -1756,12 +1736,7 @@ function RotaPage() {
 
     const facilityNurses = nurses.filter((n) => n.facility === effectiveFacility);
     const allWardNurses = facilityNurses.filter(
-      (n) =>
-        !isGlobalHead(n.role, n.facility) &&
-        !isMatron(n.role, n.facility) &&
-        !isInternType(n.role, n.facility) &&
-        !isPorterType(n.role, n.facility) &&
-        parseWards(n.ward)[0] === selectedWard,
+      (n) => !groupOf(n.role, n.facility) && parseWards(n.ward)[0] === selectedWard,
     );
 
     if (!allWardNurses.length) return;
@@ -1941,12 +1916,8 @@ function RotaPage() {
       // would shift the window forward past periodEnd.
 
       const fac = nurses.filter((n) => n.facility === effectiveFacility);
-      const getGroup = (k: FacilityWideGroup) => {
-        if (k === "matron") return fac.filter((n) => isMatron(n.role, n.facility));
-        if (k === "head") return fac.filter((n) => isGlobalHead(n.role, n.facility));
-        if (k === "porter") return fac.filter((n) => isPorterType(n.role, n.facility));
-        return fac.filter((n) => isInternType(n.role, n.facility));
-      };
+      const getGroup = (k: FacilityWideGroup) =>
+        fac.filter((n) => groupOf(n.role, n.facility) === k);
       const allGroupNurses = getGroup(key);
       const facilityIds = fac.map((n) => n.id);
 
@@ -2087,12 +2058,8 @@ function RotaPage() {
     const freshLeavefw = qc.getQueryData<LeaveInput[]>(["leave"]) ?? leave;
 
     const facilityNurses = freshNurses.filter((n) => n.facility === effectiveFacility);
-    const getGroup = (key: FacilityWideGroup) => {
-      if (key === "matron") return facilityNurses.filter((n) => isMatron(n.role, n.facility));
-      if (key === "head") return facilityNurses.filter((n) => isGlobalHead(n.role, n.facility));
-      if (key === "porter") return facilityNurses.filter((n) => isPorterType(n.role, n.facility));
-      return facilityNurses.filter((n) => isInternType(n.role, n.facility));
-    };
+    const getGroup = (key: FacilityWideGroup) =>
+      facilityNurses.filter((n) => groupOf(n.role, n.facility) === key);
     let targetNurses = getGroup(fwRoleGroup);
 
     if (!targetNurses.length) {
@@ -2194,15 +2161,9 @@ function RotaPage() {
 
     if (await usesSavedRules(effectiveFacility)) {
       setFwDialogOpen(false);
-      const groupLabels: Record<FacilityWideGroup, string> = {
-        matron: "Matron",
-        head: "Coverage Nurse",
-        porter: "Porter",
-        intern: "Nurse Intern",
-      };
       await generateWithSavedRules(
         { facility: effectiveFacility, group: fwRoleGroup },
-        `${effectiveFacility} / ${groupLabels[fwRoleGroup]}`,
+        `${effectiveFacility} / ${ROLE_GROUP_LABELS[fwRoleGroup]}`,
       );
       return;
     }
@@ -2260,21 +2221,15 @@ function RotaPage() {
         await api.post("/shift-assignments/upsert", rows.slice(i, i + 500));
       }
 
-      const labels: Record<FacilityWideGroup, string> = {
-        matron: "Matron",
-        head: "Coverage Nurse",
-        porter: "Porter",
-        intern: "Nurse Intern",
-      };
       setExtraShifts((prev) => [
         ...prev.filter((e) => !new Set(scheduledIds).has(e.nurseId)),
         ...genExtra,
       ]);
       await logAudit(
         "Generated facility-wide rota draft",
-        `${labels[fwRoleGroup]} · ${effectiveFacility} · ${ymd(genStart)} → ${ymd(genEnd)}`,
+        `${ROLE_GROUP_LABELS[fwRoleGroup]} · ${effectiveFacility} · ${ymd(genStart)} → ${ymd(genEnd)}`,
       );
-      toast.success(`${periodLabel} draft generated for ${labels[fwRoleGroup]}`);
+      toast.success(`${periodLabel} draft generated for ${ROLE_GROUP_LABELS[fwRoleGroup]}`);
       if (fwRoleGroup === "intern") qc.invalidateQueries({ queryKey: ["nurses"] });
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Failed to generate");
@@ -2285,30 +2240,17 @@ function RotaPage() {
   }
 
   async function handleClearFacilityWide(key: FacilityWideGroup) {
-    const labels: Record<FacilityWideGroup, string> = {
-      matron: "Matron",
-      head: "Coverage Nurse",
-      porter: "Porter",
-      intern: "Nurse Intern",
-    };
     if (
       !confirm(
-        `Clear draft ${labels[key]} shifts for ${periodLabel}?\nShifts already submitted or approved will NOT be affected.`,
+        `Clear draft ${ROLE_GROUP_LABELS[key]} shifts for ${periodLabel}?\nShifts already submitted or approved will NOT be affected.`,
       )
     )
       return;
     setBusy(true);
     try {
       const facilityNurseList = nurses.filter((n) => n.facility === effectiveFacility);
-      const getIds = (k: FacilityWideGroup) => {
-        if (k === "matron")
-          return facilityNurseList.filter((n) => isMatron(n.role, n.facility)).map((n) => n.id);
-        if (k === "head")
-          return facilityNurseList.filter((n) => isGlobalHead(n.role, n.facility)).map((n) => n.id);
-        if (k === "porter")
-          return facilityNurseList.filter((n) => isPorterType(n.role, n.facility)).map((n) => n.id);
-        return facilityNurseList.filter((n) => isInternType(n.role, n.facility)).map((n) => n.id);
-      };
+      const getIds = (k: FacilityWideGroup) =>
+        facilityNurseList.filter((n) => groupOf(n.role, n.facility) === k).map((n) => n.id);
       const ids = getIds(key);
       const BATCH = 200;
       for (let i = 0; i < ids.length; i += BATCH) {
@@ -2316,7 +2258,7 @@ function RotaPage() {
           `/shift-assignments?nurse_ids=${ids.slice(i, i + BATCH).join(",")}&from=${ymd(startDate)}&to=${ymd(endDate)}&status=draft`,
         );
       }
-      toast.success(`${labels[key]} draft cleared`);
+      toast.success(`${ROLE_GROUP_LABELS[key]} draft cleared`);
       await qc.refetchQueries({ queryKey: ["assignments"] });
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Failed to clear");
@@ -2326,24 +2268,11 @@ function RotaPage() {
   }
 
   async function handleSubmitFacilityWide(key: FacilityWideGroup) {
-    const labels: Record<FacilityWideGroup, string> = {
-      matron: "Matron",
-      head: "Coverage Nurse",
-      porter: "Porter",
-      intern: "Nurse Intern",
-    };
     setBusy(true);
     try {
       const facilityNurseList = nurses.filter((n) => n.facility === effectiveFacility);
-      const getIds = (k: FacilityWideGroup) => {
-        if (k === "matron")
-          return facilityNurseList.filter((n) => isMatron(n.role, n.facility)).map((n) => n.id);
-        if (k === "head")
-          return facilityNurseList.filter((n) => isGlobalHead(n.role, n.facility)).map((n) => n.id);
-        if (k === "porter")
-          return facilityNurseList.filter((n) => isPorterType(n.role, n.facility)).map((n) => n.id);
-        return facilityNurseList.filter((n) => isInternType(n.role, n.facility)).map((n) => n.id);
-      };
+      const getIds = (k: FacilityWideGroup) =>
+        facilityNurseList.filter((n) => groupOf(n.role, n.facility) === k).map((n) => n.id);
       const ids = getIds(key);
       const BATCH = 200;
       for (let i = 0; i < ids.length; i += BATCH) {
@@ -2359,7 +2288,7 @@ function RotaPage() {
       }
       await logAudit(
         "Submitted facility-wide rota for approval",
-        `${labels[key]} · ${effectiveFacility} · ${ymd(startDate)} → ${ymd(endDate)}`,
+        `${ROLE_GROUP_LABELS[key]} · ${effectiveFacility} · ${ymd(startDate)} → ${ymd(endDate)}`,
       );
       api
         .post("/rota-transitions", {
@@ -2373,7 +2302,7 @@ function RotaPage() {
           actor_name: user?.email ?? null,
         })
         .catch(() => {});
-      toast.success(`${labels[key]} schedule submitted for ${rotaApprover} review`);
+      toast.success(`${ROLE_GROUP_LABELS[key]} schedule submitted for ${rotaApprover} review`);
       qc.invalidateQueries({ queryKey: ["assignments"] });
       qc.invalidateQueries({ queryKey: ["approvals"] });
     } catch {
@@ -2521,8 +2450,7 @@ function RotaPage() {
     // When showing "all wards" for a specific facility, sort ward nurses first
     // and facility-wide nurses last. The alphabetical API order scatters
     // facility-wide roles throughout the list, causing multiple dividers.
-    const isFacilityWide = (role: string) =>
-      isGlobalHead(role) || isMatron(role) || isPorterType(role) || isInternType(role);
+    const isFacilityWide = (role: string) => groupOf(role, effectiveFacility || null) !== null;
     const displayList =
       effectiveFacility && !selectedWard && !selectedFacilityWide && !lockedWard
         ? [
@@ -2552,11 +2480,7 @@ function RotaPage() {
             {/* Phones: ward and scheduled hours sit under the name. */}
             <div className="sm:hidden text-[10px] text-muted-foreground tabular-nums">
               {[
-                isGlobalHead(n.role, n.facility) ||
-                isMatron(n.role, n.facility) ||
-                isPorterType(n.role, n.facility)
-                  ? null
-                  : parseWards(n.ward)[0],
+                hidesWard(n) ? null : parseWards(n.ward)[0],
                 (() => {
                   const h = nurseScheduledHours.get(n.id);
                   return h?.unavailable ? null : `${(h?.worked ?? 0) + (h?.leave ?? 0)}h`;
@@ -2577,12 +2501,7 @@ function RotaPage() {
           </td>
           <td className="hidden sm:table-cell px-2 py-2 text-muted-foreground text-xs">
             {(() => {
-              if (
-                isGlobalHead(n.role, n.facility) ||
-                isMatron(n.role, n.facility) ||
-                isPorterType(n.role, n.facility)
-              )
-                return "—";
+              if (hidesWard(n)) return "—";
               const ws = parseWards(n.ward);
               if (!ws.length) return "—";
               return (
@@ -3042,6 +2961,8 @@ function RotaPage() {
     });
     return { rows, noMaleShifts };
   }, [
+    groupOf,
+    hidesWard,
     colourCoding,
     showGenderSplit,
     noMaleWarning,
@@ -3125,7 +3046,7 @@ function RotaPage() {
               <p className="mt-0.5 opacity-80">
                 {workflowStatus.nextRotaStage === "draft"
                   ? `The draft schedule for the period starting ${fmtWD(workflowStatus.nextPeriodStart)} is ready. Review it below and submit for approval.`
-                  : `The rota for the period starting ${fmtWD(workflowStatus.nextPeriodStart)} auto-generates on schedule (T-19). Use this only to trigger it early.`}
+                  : `The rota for the period starting ${fmtWD(workflowStatus.nextPeriodStart)} auto-generates on schedule${daysBeforeNote(deadlines?.generate_days)}. Use this only to trigger it early.`}
               </p>
             </div>
           </div>
@@ -3867,15 +3788,7 @@ function RotaPage() {
         </div>
       )}
 
-      <Legend
-        custom={[
-          ...new Map(
-            assignments
-              .filter((a) => a.scheduled_shift && !(a.scheduled_shift.code in shiftStyles))
-              .map((a) => [a.scheduled_shift!.code, a.scheduled_shift!]),
-          ).values(),
-        ]}
-      />
+      <ShiftLegend shifts={legend} />
 
       {/* Personal schedule banner */}
       {myOnly && (
@@ -3926,8 +3839,8 @@ function RotaPage() {
             isNurseTier
               ? "Your schedule for this period has not been published yet. Check back later."
               : canGenerate
-                ? "The rota auto-generates on schedule (T-19, 19 days before the period starts). Use the button below only to trigger it early."
-                : "The rota for this period hasn't been generated yet — it auto-generates on schedule (T-19, 19 days before the period starts). No action is needed."
+                ? `The rota auto-generates on schedule${daysBeforeNote(deadlines?.generate_days)}. Use the button below only to trigger it early.`
+                : `The rota for this period hasn't been generated yet — it auto-generates on schedule${daysBeforeNote(deadlines?.generate_days)}. No action is needed.`
           }
           action={
             canGenerate && effectiveFacility && selectedWard ? (
@@ -4218,14 +4131,7 @@ function RotaPage() {
         <DialogContent className="max-w-sm">
           <DialogHeader>
             <DialogTitle>
-              Generate{" "}
-              {{
-                matron: "Matron",
-                head: "Coverage Nurse",
-                porter: "Porter",
-                intern: "Nurse Intern",
-              }[fwRoleGroup ?? "matron"] ?? ""}{" "}
-              schedule
+              Generate {ROLE_GROUP_LABELS[fwRoleGroup ?? "matron"]} schedule
             </DialogTitle>
           </DialogHeader>
 
@@ -4234,14 +4140,7 @@ function RotaPage() {
               <Building2 className="h-4 w-4 shrink-0 text-muted-foreground" />
               <span className="font-medium">{effectiveFacility}</span>
               <span className="text-muted-foreground">·</span>
-              <span>
-                {{
-                  matron: "Matron",
-                  head: "Coverage Nurse",
-                  porter: "Porter",
-                  intern: "Nurse Intern",
-                }[fwRoleGroup ?? "matron"] ?? ""}
-              </span>
+              <span>{ROLE_GROUP_LABELS[fwRoleGroup ?? "matron"]}</span>
             </div>
 
             <div>
@@ -4376,21 +4275,22 @@ function RotaPage() {
   );
 }
 
-function Legend({ custom = [] }: { custom?: ScheduledShift[] }) {
-  const items: { code: string; label: string; time: string }[] = [
-    { code: "M", label: "Morning", time: "08:00–17:00" },
-    { code: "N", label: "Night", time: "17:00–08:00" },
-    { code: "NC", label: "Night Coverage", time: "17:00–08:00" },
-    { code: "MWC", label: "Morning Weekend Coverage", time: "08:00–17:00" },
-    { code: "OFF", label: "Off", time: "" },
-    { code: "LEAVE", label: "Leave", time: "" },
-    ...custom.map((d) => ({ code: d.code, label: d.name, time: `${d.start}–${d.end}` })),
+function ShiftLegend({ shifts }: { shifts: LegendShift[] }) {
+  const items: { key: string; code: string; label: string; time: string }[] = [
+    ...shifts.map((d) => ({
+      key: `${d.code}|${d.site ?? ""}|${d.start}`,
+      code: d.code,
+      label: d.site ? `${d.name} · ${d.site}` : d.name,
+      time: `${d.start}–${d.end}`,
+    })),
+    { key: "OFF", code: "OFF", label: "Off", time: "" },
+    { key: "LEAVE", code: "LEAVE", label: "Leave", time: "" },
   ];
   return (
     <div className="flex flex-wrap items-center gap-2 mb-3 text-xs">
       {items.map((i) => (
         <span
-          key={i.code}
+          key={i.key}
           className={cn(
             "inline-flex items-center gap-1.5 px-2 py-1 rounded border",
             shiftClass(i.code),

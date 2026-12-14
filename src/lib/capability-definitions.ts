@@ -30,7 +30,7 @@ export const DEFAULT_CAPABILITIES: Capability[] = [
   },
   {
     key: "auto_generate",
-    label: "Manually Trigger Rota Generation (normally automatic at T-19)",
+    label: "Manually Trigger Rota Generation (normally automatic)",
     roles: ["admin"],
   },
   {

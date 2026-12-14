@@ -8,10 +8,10 @@ const { forEachHospital } = require("../lib/tenant-context");
 const { getWindowForPeriod, getUnitPeriod } = require("../lib/rota-period-dates");
 const {
   forceSubmitUnit,
-  roleGroupOf,
   wasRevertedToDraft,
   resolveUnitNurseIds,
 } = require("../lib/force-submit-rota");
+const { unitGroupResolver } = require("../lib/role-groups");
 const { sendMail, portalUrl } = require("../lib/mailer");
 const { withApproverRoles } = require("../lib/approver-recipients");
 const { isRotaJobPaused } = require("../lib/rota-job-pause");
@@ -29,12 +29,12 @@ function fmtPeriodDate(d) {
 const EMAIL_COPY = {
   rota_autosubmitted: (facility, unitLabel, periodStart) => ({
     subject: `Rota auto-submitted for review — ${unitLabel}`,
-    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) reached the T-17 deadline still in draft and was automatically submitted for review.</p>`,
+    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) reached the edit deadline still in draft and was automatically submitted for review.</p>`,
     ctaPath: "/approvals",
   }),
   rota_autosubmit_blocked: (facility, unitLabel, periodStart) => ({
     subject: `Action needed: rota could not auto-submit — ${unitLabel}`,
-    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) hit the T-17 deadline but could not be auto-submitted — unresolved leave requests are still blocking it. Please review.</p>`,
+    bodyHtml: `<p>The rota for <strong>${unitLabel}</strong> · ${facility} (period starting ${fmtPeriodDate(periodStart)}) hit the edit deadline but could not be auto-submitted — unresolved leave requests are still blocking it. Please review.</p>`,
     ctaPath: "/rota",
   }),
 };
@@ -74,9 +74,10 @@ async function runAutoSubmit({ simulateToday } = {}) {
       WHERE sa.status = 'draft'`,
   );
 
+  const groupOf = await unitGroupResolver(pool);
   const seen = new Set();
   for (const row of units) {
-    const roleGroup = row.ward ? null : roleGroupOf(row.role);
+    const roleGroup = row.ward ? null : groupOf(row.role, row.facility);
     const unitKey = `${row.facility}|${row.ward ?? roleGroup ?? "unknown"}`;
     if (seen.has(unitKey)) continue;
     seen.add(unitKey);
@@ -127,7 +128,7 @@ async function runAutoSubmit({ simulateToday } = {}) {
     if (result.submitted) {
       await pool
         .query(`INSERT INTO audit_logs (actor_name, action, target) VALUES ('system', $1, $2)`, [
-          "Rota auto-submitted (T-17 deadline)",
+          "Rota auto-submitted (edit deadline)",
           `${row.facility} · ${unitLabel} · ${period.periodStart} → ${period.periodEnd} (${result.count} cell(s))`,
         ])
         .catch(() => {});
@@ -178,7 +179,7 @@ async function runAutoSubmit({ simulateToday } = {}) {
         await pool.query(
           `UPDATE rota_edit_requests
               SET status = 'Expired',
-                  review_note = 'Auto-expired — the T-17 deadline passed before this request was decided.',
+                  review_note = 'Auto-expired — the edit deadline passed before this request was decided.',
                   reviewed_at = NOW(), updated_at = NOW()
             WHERE id = $1`,
           [grant.id],

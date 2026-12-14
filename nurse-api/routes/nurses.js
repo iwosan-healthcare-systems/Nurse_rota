@@ -1,7 +1,9 @@
 const router = require("express").Router();
 const pool = require("../db");
 const { requireCapability, checkCapability } = require("../middleware/capability");
-const { resolveUnitNurseIds, roleGroupOf } = require("../lib/force-submit-rota");
+const { resolveUnitNurseIds } = require("../lib/force-submit-rota");
+const { activeRoleGroups, roleGroupResolver, ROLE_GROUP_LABELS } = require("../lib/role-groups");
+const { jobRoles } = require("../lib/job-roles");
 const { getUnitPeriod } = require("../lib/rota-period-dates");
 const { sendMail, portalUrl } = require("../lib/mailer");
 const { removeFromRota, returnToRota } = require("../lib/remove-from-rota");
@@ -16,13 +18,6 @@ const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 const GENDERS = ["male", "female"];
 const genderOf = (value) => (value === undefined || value === null || value === "" ? null : value);
 const badGender = (value) => genderOf(value) !== null && !GENDERS.includes(value);
-
-const ROLE_GROUP_LABELS = {
-  matron: "Matron",
-  head: "Coverage Nurse",
-  porter: "Porter",
-  intern: "Nurse Intern",
-};
 
 // Keep in sync with the rota scheduler: these role groups are scheduled at
 // facility level, so a ward value would make staff appear in the wrong bucket.
@@ -41,7 +36,8 @@ function wardForRole(role, ward) {
 // ordinary full-facility generation covers that case already.
 async function notifyNewStaff(nurse) {
   if (!nurse.facility) return;
-  const group = roleGroupOf(nurse.role);
+  const groupOf = roleGroupResolver(await activeRoleGroups(pool, "9999-12-31"));
+  const group = groupOf(nurse.role, nurse.facility);
   const ward = nurse.ward && !group ? nurse.ward : null;
 
   const nurseIds = await resolveUnitNurseIds({ facility: nurse.facility, ward, roleGroup: group });
@@ -134,6 +130,14 @@ router.get(
 
     const { rows } = await pool.query(query, params);
     res.json(rows);
+  }),
+);
+
+// Job roles to offer when adding or editing staff, per site.
+router.get(
+  "/job-roles",
+  wrap(async (req, res) => {
+    res.json(await jobRoles(pool));
   }),
 );
 

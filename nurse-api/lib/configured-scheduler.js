@@ -1,6 +1,7 @@
 // Pure, preview-only engine. All database access and authorization live in the service.
 const legacy = require("./auto-schedule.generated");
 const { applyCoverageRules } = require("./coverage-rules");
+const { activeRequirements } = require("./assistant-schedule");
 const { seedConfiguration, validateConfiguration } = require("./scheduling-configuration");
 const DAY = 86400000;
 const mod = (value, divisor) => ((value % divisor) + divisor) % divisor;
@@ -460,7 +461,7 @@ function generateConfiguredPreview({
     const key = JSON.stringify([a.wardId, a.date, a.shift, category]);
     counts.set(key, (counts.get(key) || 0) + 1);
   }
-  for (const r of config.requirements)
+  for (const r of activeRequirements(config))
     for (const date of dates) {
       if (mod(new Date(`${date}T00:00:00Z`).getUTCDay() - 1, 7) + 1 !== r.weekday) continue;
       const actual = counts.get(JSON.stringify([r.wardId, date, r.shift, r.category])) || 0;

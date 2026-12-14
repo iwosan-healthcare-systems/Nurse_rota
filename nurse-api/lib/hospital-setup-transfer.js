@@ -6,6 +6,7 @@
 // Database ids differ between environments, so wards are referred to by name.
 const crypto = require("crypto");
 const { merge, equal, conflictKey } = require("./three-way-merge");
+const { cleanQuestions } = require("./locum-questions");
 const FORMAT = "nrota-hospital-setup";
 const VERSION = 1;
 
@@ -58,7 +59,9 @@ async function exportSetup(db, hospitalId, setupKeys) {
       [hospitalId],
     ),
     db.query("SELECT key, value FROM portal_settings WHERE key = ANY($1)", [setupKeys]),
-    db.query("SELECT id, name, facility, locum_eligible FROM wards ORDER BY facility, name"),
+    db.query(
+      "SELECT id, name, facility, locum_eligible, locum_questions FROM wards ORDER BY facility, name",
+    ),
     db.query(
       `SELECT f.legacy_facility AS facility, f.timezone, v.configuration
        FROM scheduling_facilities f
@@ -105,6 +108,7 @@ async function exportSetup(db, hospitalId, setupKeys) {
       name: w.name,
       facility: w.facility,
       locum_eligible: !!w.locum_eligible,
+      locum_questions: w.locum_questions ?? null,
     })),
     scheduling,
     roleEntitlements: entitlements.rows,
@@ -130,6 +134,11 @@ function checkFile(file) {
       add(`${p}.name`, "Ward name required (up to 160 characters)");
     if (w.facility !== null && (typeof w.facility !== "string" || !w.facility.trim()))
       add(`${p}.facility`, "Site required");
+    try {
+      cleanQuestions(w.locum_questions);
+    } catch (error) {
+      add(`${p}.locum_questions`, error.message);
+    }
     // Staffing minimums in older files are ignored: staffing lives in the
     // scheduling rules (requirements), which the file also carries.
     const key = `${w.facility ?? ""}|${String(w.name).trim().toLowerCase()}`;
@@ -183,6 +192,8 @@ const wardShape = (w) => ({
   name: String(w.name).trim(),
   facility: w.facility,
   locum_eligible: !!w.locum_eligible,
+  // Left out when not set, so files without questions never remove a ward's own.
+  ...(w.locum_questions ? { locum_questions: cleanQuestions(w.locum_questions) } : {}),
 });
 
 async function readBase(db) {
@@ -349,6 +360,7 @@ async function importSetup({ resolutions = {}, dryRun = false, ...options }) {
   return runImport({ ...options, resolutions, write: true });
 }
 
+const questionsJson = (w) => (w.locum_questions ? JSON.stringify(w.locum_questions) : null);
 async function runImport({ pool, service, userId, file, resolutions, write }) {
   const { wards, scheduling, entitlements } = checkFile(file);
   const base = await readBase(pool);
@@ -371,7 +383,7 @@ async function runImport({ pool, service, userId, file, resolutions, write }) {
     if (write) await client.query("BEGIN");
     const baseWards = new Map((base.wards ?? []).map((w) => [wardKey(w), wardShape(w)]));
     const { rows: liveRows } = await client.query(
-      `SELECT DISTINCT ON (facility, lower(name)) id, name, facility, locum_eligible
+      `SELECT DISTINCT ON (facility, lower(name)) id, name, facility, locum_eligible, locum_questions
        FROM wards ORDER BY facility, lower(name), created_at`,
     );
     const liveWards = new Map(liveRows.map((w) => [wardKey(w), w]));
@@ -395,14 +407,14 @@ async function runImport({ pool, service, userId, file, resolutions, write }) {
       else counts.wardsAdded++;
       if (!write) continue;
       if (live)
-        await client.query("UPDATE wards SET locum_eligible = $2 WHERE id = $1", [
-          live.id,
-          value.locum_eligible,
-        ]);
+        await client.query(
+          "UPDATE wards SET locum_eligible = $2, locum_questions = $3 WHERE id = $1",
+          [live.id, value.locum_eligible, questionsJson(value)],
+        );
       else
         await client.query(
-          "INSERT INTO wards (name, facility, locum_eligible) VALUES ($1, $2, $3)",
-          [value.name, value.facility, value.locum_eligible],
+          "INSERT INTO wards (name, facility, locum_eligible, locum_questions) VALUES ($1, $2, $3, $4)",
+          [value.name, value.facility, value.locum_eligible, questionsJson(value)],
         );
     }
     const entKey = (e) => `${e.role}|${e.type}`;

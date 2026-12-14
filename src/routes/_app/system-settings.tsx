@@ -4,6 +4,12 @@ import { PageHeader } from "@/components/PageHeader";
 import { useAuth } from "@/lib/auth-context";
 import { GEO_FENCE_RADIUS_M, type FacilityLocation, type GpsSettings } from "@/lib/geo-fence";
 import { api } from "@/lib/api";
+import {
+  DEFAULT_ROTA_DEADLINES,
+  ROTA_DEADLINES_QUERY_KEY,
+  daysBefore,
+  type RotaDeadlines,
+} from "@/lib/rota-deadlines";
 import { cn } from "@/lib/utils";
 import {
   Pencil,
@@ -35,18 +41,23 @@ type RotaJobsPaused = {
 };
 
 const ROTA_JOB_LABELS: Record<keyof RotaJobsPaused, string> = {
-  auto_generate: "Auto-Generate (T-19)",
-  auto_submit: "Auto-Submit (T-17)",
-  auto_publish: "Auto-Publish (T-14)",
+  auto_generate: "Auto-Generate",
+  auto_submit: "Auto-Submit",
+  auto_publish: "Auto-Publish",
 };
-
-const ROTA_JOB_DESCRIPTIONS: Record<keyof RotaJobsPaused, string> = {
-  auto_generate:
-    "Generates each unit's next draft rota 19 days before its period starts, so a head nurse doesn't have to click Generate.",
-  auto_submit:
-    "Force-submits any unit still sitting in draft 17 days before its period starts, and closes out any still-pending edit-access requests for it.",
-  auto_publish:
-    "Publishes any approved unit 14 days before its period starts, and alerts the rota approvers and admins if a unit is still unapproved at that point.",
+// Each job runs on its deadline from the Rota Deadlines tab.
+const ROTA_JOB_DEADLINE: Record<keyof RotaJobsPaused, keyof RotaDeadlines> = {
+  auto_generate: "generate_days",
+  auto_submit: "edit_close_days",
+  auto_publish: "publish_deadline_days",
+};
+const ROTA_JOB_DESCRIPTIONS: Record<keyof RotaJobsPaused, (when: string) => string> = {
+  auto_generate: (when) =>
+    `Generates each unit's next draft rota ${when}, so a head nurse doesn't have to click Generate.`,
+  auto_submit: (when) =>
+    `Force-submits any unit still sitting in draft ${when}, and closes out any still-pending edit-access requests for it.`,
+  auto_publish: (when) =>
+    `Publishes any approved unit ${when}, and alerts the rota approvers and admins if a unit is still unapproved at that point.`,
 };
 
 const ALL_LEAVE_TYPES = [
@@ -80,22 +91,6 @@ function formatBytes(n: number): string {
   }
   return `${value.toFixed(1)} ${units[unit]}`;
 }
-
-type RotaDeadlines = {
-  leave_closure_days: number;
-  generate_days: number;
-  edit_close_days: number;
-  publish_deadline_days: number;
-  revert_grace_days: number;
-};
-
-const DEFAULT_ROTA_DEADLINES: RotaDeadlines = {
-  leave_closure_days: 21,
-  generate_days: 19,
-  edit_close_days: 17,
-  publish_deadline_days: 14,
-  revert_grace_days: 2,
-};
 
 const ROTA_DEADLINE_FIELDS: {
   key: keyof RotaDeadlines;
@@ -173,6 +168,7 @@ export const Route = createFileRoute("/_app/system-settings")({
 // "/system-settings" — its visibility is hardcoded to isAdmin below, not
 // tag-assignable to any role the way ordinary pages are).
 function SystemSettingsPage() {
+  const queryClient = useQueryClient();
   const navigate = useNavigate({ from: Route.fullPath });
   const { isAdmin, isSuperAdmin, loading } = useAuth();
   const { tab: tabParam } = Route.useSearch();
@@ -213,7 +209,7 @@ function SystemSettingsPage() {
   const [rotaJobsPaused, setRotaJobsPaused] = useState<RotaJobsPaused>(defaultRotaJobsPaused);
   const [rotaJobSaving, setRotaJobSaving] = useState<keyof RotaJobsPaused | null>(null);
 
-  // Rota lifecycle deadlines (T-21/T-19/T-17/T-14) — single source of truth
+  // Rota lifecycle deadlines — single source of truth
   // shared by rpc.js's workflow-status, leave-requests.js's closure check,
   // and all three cron jobs (see nurse-api/lib/rota-deadline-settings.js).
   const [rotaDeadlines, setRotaDeadlines] = useState<RotaDeadlines>(DEFAULT_ROTA_DEADLINES);
@@ -397,6 +393,9 @@ function SystemSettingsPage() {
     try {
       await api.put("/portal-settings/rota_deadlines", { value: rotaDeadlinesDraft });
       setRotaDeadlines(rotaDeadlinesDraft);
+      // Pages mentioning the deadlines show the new days straight away.
+      void queryClient.invalidateQueries({ queryKey: ROTA_DEADLINES_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: ["workflow-status"] });
       setRotaDeadlinesEditing(false);
       setRotaDeadlinesDraft(null);
       toast.success("Rota deadlines saved");
@@ -998,7 +997,7 @@ function SystemSettingsPage() {
               <h2 className="text-sm font-semibold">Rota Lifecycle Jobs</h2>
               <p className="text-xs text-muted-foreground mt-0.5">
                 Pause or resume the automatic rota jobs without a deploy. Takes effect within one
-                5-minute tick in either direction.
+                5-minute tick in either direction. The days follow the Rota Deadlines tab.
               </p>
             </div>
             <div className="divide-y">
@@ -1006,9 +1005,16 @@ function SystemSettingsPage() {
                 <div key={job} className="px-5 py-4 flex items-center gap-4">
                   <Timer className="h-4 w-4 text-muted-foreground shrink-0" />
                   <div className="flex-1">
-                    <p className="text-sm font-medium">{ROTA_JOB_LABELS[job]}</p>
+                    <p className="text-sm font-medium">
+                      {ROTA_JOB_LABELS[job]}{" "}
+                      <span className="font-normal text-muted-foreground">
+                        · {daysBefore(rotaDeadlines[ROTA_JOB_DEADLINE[job]])}
+                      </span>
+                    </p>
                     <p className="text-xs text-muted-foreground mt-0.5">
-                      {ROTA_JOB_DESCRIPTIONS[job]}
+                      {ROTA_JOB_DESCRIPTIONS[job](
+                        daysBefore(rotaDeadlines[ROTA_JOB_DEADLINE[job]]),
+                      )}
                     </p>
                   </div>
                   <span

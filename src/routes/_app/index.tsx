@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { PageHeader } from "@/components/PageHeader";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { daysBeforeNote, useRotaDeadlines } from "@/lib/rota-deadlines";
 import {
   assignmentScheduledHours,
   type AssignmentDefinition,
@@ -120,7 +121,7 @@ function isFacilityWideRole(role: string | undefined) {
 
 type Assignment = {
   shift: string;
-  scheduled_shift?: { name: string } | null;
+  scheduled_shift?: { name: string; start: string; end: string } | null;
   shift_date: string;
   ward: string | null;
   status: string;
@@ -426,6 +427,12 @@ function NurseDashboard() {
   };
   const shiftTime: Record<string, string> = { M: "08:00 – 17:00", N: "17:00 – 08:00" };
 
+  // The times saved with the shift; built-in times only when none were saved.
+  const saved = effectiveAssignment?.scheduled_shift;
+  const todayTime = saved
+    ? `${saved.start} – ${saved.end}`
+    : shiftTime[effectiveAssignment?.shift ?? ""];
+
   const isShiftActive = activeLog?.ended_at == null;
   const elapsedMs =
     activeLog && activeLog.ended_at == null
@@ -591,10 +598,10 @@ function NurseDashboard() {
                   </span>
                 )}
               </div>
-              {shiftTime[effectiveAssignment.shift] && (
+              {todayTime && effectiveAssignment.shift !== "LEAVE" && (
                 <p className="text-sm text-muted-foreground">
                   <Clock className="h-3.5 w-3.5 inline mr-1" />
-                  {shiftTime[effectiveAssignment.shift]}
+                  {todayTime}
                 </p>
               )}
               {effectiveAssignment.ward && (
@@ -787,6 +794,7 @@ const FW_GROUP_LABELS: Record<string, string> = {
   head: "Coverage Nurses",
   porter: "Porter",
   intern: "Nurse Interns",
+  na: "Nursing Assistants",
   facility_wide: "Facility-Wide Staff",
 };
 
@@ -815,7 +823,17 @@ function parseRegenKey(key: string) {
 // head_nurse and chief_matron) and ManagementDashboard. Queries are deduplicated
 // by TanStack Query when both components mount simultaneously.
 function ManagementAlerts() {
-  const { isAdmin, nurseFacility, canApproveLeave, activeRole, user, approverName } = useAuth();
+  const {
+    isAdmin,
+    nurseFacility,
+    canApproveLeave,
+    canApproveRota,
+    canPublishRota,
+    activeRole,
+    user,
+    approverName,
+  } = useAuth();
+  const deadlines = useRotaDeadlines();
   // Who approves rotas and grants edit access at this hospital (e.g. "CNO").
   const rotaApprover = approverName("approve_rota");
   const editAccessApprover = approverName("grant_rota_edit_access");
@@ -941,12 +959,12 @@ function ManagementAlerts() {
 
   const wfReady = !!workflowStatus?.firstRotaPublished;
   const stage = workflowStatus?.nextRotaStage;
-  // Generation is now automatic (T-19) — a manual trigger is admin-only, so
+  // Generation is now automatic — a manual trigger is admin-only, so
   // this banner becomes purely informational for everyone else.
   const canWfGenerate = isAdmin;
   const canWfSubmit = activeRole === "head_nurse" || isAdmin;
-  const canWfApproveRota = activeRole === "cno" || isAdmin;
-  const canWfPublish = activeRole === "cno" || isAdmin;
+  const canWfApproveRota = canApproveRota || isAdmin;
+  const canWfPublish = canPublishRota || isAdmin;
   const showWfGenerate =
     wfReady && workflowStatus?.leaveIsClosed && canWfGenerate && stage === "none";
   const showWfSubmit = wfReady && stage === "draft" && canWfSubmit;
@@ -958,7 +976,7 @@ function ManagementAlerts() {
   // Status timeline banner — unlike the role-gated "action needed" banners
   // above, this one is visible to every role (everyone renders ManagementAlerts,
   // see the comment on Dashboard()) so anyone can see where the next rota
-  // period stands across T-21/T-19/T-17/T-14, not just whoever's turn it is
+  // period stands across the deadlines, not just whoever's turn it is
   // to act.
   const fmtGenerateDate = fmtWD(workflowStatus?.generateDate);
   const fmtEditCloseDate = fmtWD(workflowStatus?.editCloseDate);
@@ -970,24 +988,24 @@ function ManagementAlerts() {
   if (stage === "none") {
     if (workflowStatus?.leaveIsClosed) {
       wfTimelineTitle = `Leave requests closed for ${wfPeriodStr}`;
-      wfTimelineDetail = `The rota for this period auto-generates on ${fmtGenerateDate} (T-19).`;
+      wfTimelineDetail = `The rota for this period auto-generates on ${fmtGenerateDate}${daysBeforeNote(deadlines?.generate_days)}.`;
     } else {
       wfTimelineTitle = `Next rota period: ${wfPeriodStr}`;
-      wfTimelineDetail = `Leave requests for this period close ${fmtLeaveCloseDate} (T-21).`;
+      wfTimelineDetail = `Leave requests for this period close ${fmtLeaveCloseDate}${daysBeforeNote(deadlines?.leave_closure_days)}.`;
     }
   } else if (stage === "draft") {
     wfTimelineTitle = `Draft rota generated for ${wfPeriodStr}`;
-    wfTimelineDetail = `Open for edits (by request to ${editAccessApprover}) until ${fmtEditCloseDate} (T-17), when it's automatically submitted for ${rotaApprover} review.`;
+    wfTimelineDetail = `Open for edits (by request to ${editAccessApprover}) until ${fmtEditCloseDate}${daysBeforeNote(deadlines?.edit_close_days)}, when it's automatically submitted for ${rotaApprover} review.`;
   } else if (stage === "submitted") {
     wfTimelineTitle = totalUnits
       ? `${stageCounts?.submitted ?? 0} of ${totalUnits} unit(s) submitted for ${rotaApprover} review — ${wfPeriodStr}`
       : `Rota for ${wfPeriodStr} submitted for ${rotaApprover} review`;
-    wfTimelineDetail = `${rotaApprover} approval is due by ${fmtPublishDeadline} (T-14).${unitCountsBreakdown("submitted")}`;
+    wfTimelineDetail = `${rotaApprover} approval is due by ${fmtPublishDeadline}${daysBeforeNote(deadlines?.publish_deadline_days)}.${unitCountsBreakdown("submitted")}`;
   } else if (stage === "cno_approved") {
     wfTimelineTitle = totalUnits
       ? `${stageCounts?.cno_approved ?? 0} of ${totalUnits} unit(s) approved by ${rotaApprover} — ${wfPeriodStr}`
       : `Rota for ${wfPeriodStr} approved by ${rotaApprover}`;
-    wfTimelineDetail = `Ready to publish — auto-publishes ${fmtPublishDeadline} (T-14) if not published sooner.${unitCountsBreakdown("cno_approved")}`;
+    wfTimelineDetail = `Ready to publish — auto-publishes ${fmtPublishDeadline}${daysBeforeNote(deadlines?.publish_deadline_days)} if not published sooner.${unitCountsBreakdown("cno_approved")}`;
     wfTimelineDone = true;
   } else if (stage === "published") {
     wfTimelineTitle = totalUnits
@@ -1060,8 +1078,9 @@ function ManagementAlerts() {
               Rota not yet generated (admin override)
             </p>
             <p className="text-sm mt-1 text-blue-700 dark:text-blue-400">
-              Leave window for {wfPeriodStr} is closed. The rota auto-generates on schedule (T-19) —
-              use the Rota page only to trigger it early.
+              Leave window for {wfPeriodStr} is closed. The rota auto-generates on schedule
+              {daysBeforeNote(deadlines?.generate_days)} — use the Rota page only to trigger it
+              early.
             </p>
           </div>
         </div>
@@ -1075,7 +1094,8 @@ function ManagementAlerts() {
             </p>
             <p className="text-sm text-amber-700 dark:text-amber-400 mt-1">
               The draft schedule for {wfPeriodStr} is ready. Go to the Rota page to review and
-              submit it (it auto-submits at the T-17 deadline if you don't).
+              submit it (it auto-submits at the edit deadline
+              {daysBeforeNote(deadlines?.edit_close_days)} if you don't).
             </p>
           </div>
         </div>
@@ -1107,7 +1127,8 @@ function ManagementAlerts() {
             </p>
             <p className="text-sm text-amber-700 dark:text-amber-400 mt-1">
               Approved by {rotaApprover} for {wfPeriodStr}. Go to Approvals to publish (or it
-              auto-publishes at the T-14 deadline).
+              auto-publishes at the deadline
+              {daysBeforeNote(deadlines?.publish_deadline_days)}).
               {unitCountsBreakdown("cno_approved")}
             </p>
           </div>

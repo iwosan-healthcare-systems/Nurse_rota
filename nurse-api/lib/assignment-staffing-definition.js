@@ -1,3 +1,5 @@
+const { activeRequirements } = require("./assistant-schedule");
+
 function assignmentStaffingDefinition(assignment, run) {
   const linked = assignment.shift_definition_run_id ?? assignment.scheduling_run_id;
   if (!linked) return null;
@@ -16,7 +18,9 @@ function assignmentStaffingDefinition(assignment, run) {
   return {
     wardId: ward.id,
     category: role.category,
-    requirements: run.configuration_snapshot.requirements.filter((r) => r.wardId === ward.id),
+    requirements: activeRequirements(run.configuration_snapshot).filter(
+      (r) => r.wardId === ward.id,
+    ),
     error: null,
   };
 }

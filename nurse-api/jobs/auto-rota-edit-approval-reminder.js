@@ -75,7 +75,7 @@ async function runSendRotaEditApprovalReminders() {
             to: email,
             subject: `Reminder — edit-access request for ${unitLabel} still awaiting approval`,
             title: "Approval reminder",
-            bodyHtml: `<p><strong>${r.requested_by_name ?? "A head nurse"}</strong>'s edit-access request for <strong>${unitLabel}</strong> · ${r.facility} is still <strong>Pending</strong>, and the T-17 deadline is approaching — after that, the draft force-submits as-is and this request expires unactioned.</p>`,
+            bodyHtml: `<p><strong>${r.requested_by_name ?? "A head nurse"}</strong>'s edit-access request for <strong>${unitLabel}</strong> · ${r.facility} is still <strong>Pending</strong>, and the edit deadline is approaching — after that, the draft force-submits as-is and this request expires unactioned.</p>`,
             ctaText: "Review in Approvals",
             ctaUrl: portalUrl("/approvals"),
           }).catch(() => {});

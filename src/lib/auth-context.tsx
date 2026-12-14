@@ -434,7 +434,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Mirrors the API's requireCapability("manage_rota_periods", ["admin", "cno"]).
     canManageRotaPeriods: cap("manage_rota_periods", ["admin", "cno"]),
     canEditRota: cap("edit_rota", ["admin", "head_nurse"]),
-    // Rota generation is now automatic (T-19) — a manual trigger is only ever
+    // Rota generation is now automatic — a manual trigger is only ever
     // an admin emergency override, not a normal head_nurse action.
     canAutoGenerate: cap("auto_generate", ["admin"]),
     canSubmitApproval: cap("submit_approval", ["admin", "head_nurse"]),

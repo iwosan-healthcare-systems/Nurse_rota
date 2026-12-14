@@ -62,6 +62,8 @@ export const Route = createFileRoute("/_app/staff")({
   component: StaffPage,
 });
 
+// Job roles recognised in Excel imports. The roles offered when adding or editing
+// staff are the hospital's own (useJobRoles).
 const NURSE_ROLES = [
   "Nurse",
   "Surgical Nurse",
@@ -82,16 +84,94 @@ const NURSE_ROLES = [
 // not "head nurse - day").
 function isNoWardRole(role: string) {
   // Facility-wide groups come from activated configurations, with legacy role names otherwise.
-  return roleGroupOf(role) !== null;
+  // Nursing assistants keep their ward on record even on a separate schedule, so
+  // the site can tie them to their wards again.
+  return ![null, "na"].includes(roleGroupOf(role));
+}
+
+type JobRoles = {
+  default: string[];
+  sites: Record<string, { active: string[]; unscheduled: string[] }>;
+};
+
+/** The job roles this hospital uses at each site (nurse-api/lib/job-roles.js). */
+function useJobRoles() {
+  const { data } = useQuery({
+    queryKey: ["staff-job-roles"],
+    refetchOnMount: "always",
+    queryFn: () => api.get<JobRoles>("/nurses/job-roles"),
+  });
+  const all = data
+    ? [...new Set([...Object.values(data.sites).flatMap((s) => s.active), ...data.default])]
+    : [];
+  return {
+    /** Every role used at any site. */
+    all,
+    forSite: (facility: string) => {
+      if (!data) return { active: [], unscheduled: [] };
+      if (data.sites[facility]) return data.sites[facility];
+      return { active: facility ? data.default : all, unscheduled: [] };
+    },
+  };
+}
+
+function RoleField({
+  id,
+  value,
+  facility,
+  onChange,
+}: {
+  id: string;
+  value: string;
+  facility: string;
+  onChange: (role: string) => void;
+}) {
+  const { active, unscheduled } = useJobRoles().forSite(facility);
+  const known = active.find((r) => r.toLowerCase() === value.toLowerCase());
+  return (
+    <Field
+      id={id}
+      label="Role"
+      hint={
+        unscheduled.length
+          ? "Greyed-out roles must first be added to this site in Scheduling → Staff roles."
+          : undefined
+      }
+    >
+      <select
+        id={id}
+        title="Role"
+        value={known ?? value}
+        onChange={(e) => onChange(e.target.value)}
+        className={inputCls}
+      >
+        {/* Keeps the saved role visible when this site does not use it. */}
+        {!known && (
+          <option value={value}>
+            {value}
+            {active.length > 0 ? " (not used at this site)" : ""}
+          </option>
+        )}
+        {active.map((r) => (
+          <option key={r}>{r}</option>
+        ))}
+        {unscheduled.map((r) => (
+          <option key={r} disabled>
+            {r}
+          </option>
+        ))}
+      </select>
+    </Field>
+  );
 }
 
 // Auto-correct role strings from Excel imports to exact system role names.
-function normalizeRole(raw: string): string {
+function normalizeRole(raw: string, hospitalRoles: string[]): string {
   if (!raw) return "Nurse";
   const s = raw.trim();
 
   // Exact case-insensitive match wins immediately
-  const exact = NURSE_ROLES.find((r) => r.toLowerCase() === s.toLowerCase());
+  const exact = [...hospitalRoles, ...NURSE_ROLES].find((r) => r.toLowerCase() === s.toLowerCase());
   if (exact) return exact;
 
   // Surgical Nurse / Surgical Nurse - Day
@@ -249,6 +329,7 @@ function StaffPage() {
 
   const [search, setSearch] = useState("");
   const [filterRole, setFilterRole] = useState("");
+  const jobRoles = useJobRoles();
   const [filterFacility, setFilterFacility] = useState("");
   const [filterWard, setFilterWard] = useState("");
   const [filterStatus, setFilterStatus] = useState<"" | "active" | "inactive">("");
@@ -595,11 +676,13 @@ function StaffPage() {
             className="h-9 px-2 rounded-md border bg-card text-sm outline-none focus:ring-2 focus:ring-ring w-full sm:w-auto"
           >
             <option value="">All roles</option>
-            {NURSE_ROLES.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
+            {[...new Set([...jobRoles.all, ...nurses.map((n) => n.role)])]
+              .filter(Boolean)
+              .map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
           </select>
 
           {/* Ward filter */}
@@ -1141,22 +1224,15 @@ function AddNurseModal({
           />
         </Field>
         <GenderField id="nurse-gender" value={gender} onChange={setGender} />
-        <Field id="nurse-role" label="Role">
-          <select
-            id="nurse-role"
-            title="Role"
-            value={role}
-            onChange={(e) => {
-              setRole(e.target.value);
-              setNurseWards([]);
-            }}
-            className={inputCls}
-          >
-            {NURSE_ROLES.map((r) => (
-              <option key={r}>{r}</option>
-            ))}
-          </select>
-        </Field>
+        <RoleField
+          id="nurse-role"
+          value={role}
+          facility={facility}
+          onChange={(newRole) => {
+            setRole(newRole);
+            setNurseWards([]);
+          }}
+        />
         <Field id="nurse-facility" label="Facility">
           <select
             id="nurse-facility"
@@ -1295,24 +1371,16 @@ function EditNurseModal({
           />
         </Field>
         <GenderField id="edit-gender" value={gender} onChange={setGender} />
-        <Field id="edit-role" label="Role">
-          <select
-            id="edit-role"
-            title="Role"
-            value={role}
-            onChange={(e) => {
-              const newRole = e.target.value;
-              setRole(newRole);
-              // Only clear wards when switching to a no-ward role
-              if (isNoWardRole(newRole)) setNurseWards([]);
-            }}
-            className={inputCls}
-          >
-            {NURSE_ROLES.map((r) => (
-              <option key={r}>{r}</option>
-            ))}
-          </select>
-        </Field>
+        <RoleField
+          id="edit-role"
+          value={role}
+          facility={facility}
+          onChange={(newRole) => {
+            setRole(newRole);
+            // Only clear wards when switching to a no-ward role
+            if (isNoWardRole(newRole)) setNurseWards([]);
+          }}
+        />
         <Field id="edit-facility" label="Facility">
           <select
             id="edit-facility"
@@ -1382,6 +1450,11 @@ function UploadModal({
   const qc = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
   const [facility, setFacility] = useState("");
+  const jobRoles = useJobRoles();
+  const roleUsed = (role: string) => {
+    const { active } = jobRoles.forSite(facility);
+    return !active.length || active.some((r) => r.toLowerCase() === role.toLowerCase());
+  };
   const [rows, setRows] = useState<
     {
       name: string;
@@ -1469,7 +1542,7 @@ function UploadModal({
           return {
             name: get("name", "full name", "nurse"),
             employee_id: get("employee id", "emp id", "employee number", "emp no", "staff id"),
-            role: normalizeRole(get("role", "position")),
+            role: normalizeRole(get("role", "position"), jobRoles.all),
             ward: normalizedWard,
             email: get("email", "email address"),
             gender: normalizeGender(get("gender", "sex")),
@@ -1588,7 +1661,19 @@ function UploadModal({
                       <td className="px-3 py-1.5 font-mono text-xs text-muted-foreground">
                         {r.employee_id || "—"}
                       </td>
-                      <td className="px-3 py-1.5 text-muted-foreground">{r.role}</td>
+                      <td className="px-3 py-1.5 text-muted-foreground">
+                        {roleUsed(r.role) ? (
+                          r.role
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400"
+                            title="This role is not used at this site"
+                          >
+                            <AlertTriangle className="h-3 w-3 shrink-0" />
+                            {r.role}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-3 py-1.5">
                         {r.ward ? (
                           r.wardMatched ? (
@@ -1612,6 +1697,16 @@ function UploadModal({
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+
+        {rows.some((r) => !roleUsed(r.role)) && (
+          <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-950/20 dark:border-amber-700 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <span>
+              Some rows have a role this site does not use (highlighted above). Correct the file, or
+              add the role in Scheduling → Staff roles; until then their rota cannot be generated.
+            </span>
           </div>
         )}
 

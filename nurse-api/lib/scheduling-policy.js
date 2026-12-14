@@ -303,6 +303,24 @@ function createPolicyService({
       [facilityName],
     );
     const policy = facility.id ? await policyAt(pool, facility.id, date) : null;
+    // The site's shifts for this period: the rules in use then, or its latest
+    // saved rules. Shifts no role can work are left out.
+    const {
+      rows: [rules],
+    } = facility.id
+      ? await pool.query(
+          `SELECT COALESCE(
+             (SELECT configuration_snapshot FROM scheduling_runs WHERE id = $2),
+             (SELECT configuration FROM scheduling_config_versions
+              WHERE facility_id = $1 ORDER BY version DESC LIMIT 1)) AS configuration`,
+          [facility.id, policy?.source_run_id ?? null],
+        )
+      : { rows: [] };
+    const config = rules?.configuration;
+    const worked = new Set([
+      ...(config?.roles ?? []).flatMap((r) => r.allowedShifts),
+      ...(config?.coverageRules ?? []).map((r) => r.shift),
+    ]);
     // Only Lagoon falls back to the built-in generator; other hospitals must
     // generate from saved rules (the server explains when none are saved).
     return {
@@ -311,13 +329,19 @@ function createPolicyService({
       builtInAllowed:
         usesLagoonDefaults(facility.current_hospital) &&
         usesLagoonDefaults(facility.organization_id),
+      // Null: no saved rules at this site yet.
+      shifts: config
+        ? config.shifts
+            .filter((s) => worked.has(s.code))
+            .map(({ code, name, start, end }) => ({ code, name, start, end }))
+        : null,
     };
   }
   // Rota page generation with the saved rules: a ward, a facility-wide group, or
   // staff joining an already generated period from their first date.
   async function generateForRota(userId, body) {
     assertBody(body, ["facility", "startDate", "ward", "group", "nurseIds", "fromDate"]);
-    const groups = ["head", "matron", "porter", "intern"];
+    const groups = ["head", "matron", "porter", "intern", "na"];
     if (
       typeof body.facility !== "string" ||
       !validDate(body.startDate) ||
@@ -425,7 +449,7 @@ function createPolicyService({
       assertBody(body, ["startDate", "unit"]);
       const validUnit =
         typeof body.unit === "string" &&
-        (["all", "group:head", "group:matron", "group:porter", "group:intern"].includes(
+        (["all", "group:head", "group:matron", "group:porter", "group:intern", "group:na"].includes(
           body.unit,
         ) ||
           (body.unit.startsWith("ward:") && UUID.test(body.unit.slice(5))));

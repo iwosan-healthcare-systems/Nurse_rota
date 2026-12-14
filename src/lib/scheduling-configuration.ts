@@ -23,7 +23,7 @@ export type SchedulingRole = {
   allowedShifts: string[];
   category: "nurse" | "na" | "none";
   scope: "ward" | "facility";
-  approvalGroup: "ward" | "head" | "matron" | "porter" | "intern";
+  approvalGroup: "ward" | "head" | "matron" | "porter" | "intern" | "na";
   specialRule: "none" | "legacy_coverage_v1" | "legacy_intern_v1" | "legacy_porter_v1";
   requiresReview: boolean;
 };
@@ -278,6 +278,32 @@ export function renameShift(
       : {}),
   };
 }
+/** True when nursing assistants are on one schedule of their own instead of with
+ * their wards. Mirrors nurse-api/lib/assistant-schedule.js. */
+export function assistantsSeparate(config: SchedulingConfiguration) {
+  const roles = config.roles.filter((r) => r.category === "na");
+  return roles.length > 0 && roles.every((r) => r.scope === "facility");
+}
+
+/** Put every nursing assistant role on one separate schedule, or back in the wards. */
+export function setAssistantsSeparate(
+  config: SchedulingConfiguration,
+  separate: boolean,
+): SchedulingConfiguration {
+  return {
+    ...config,
+    roles: config.roles.map((r) => {
+      if (r.category !== "na") return r;
+      if (separate) return { ...r, scope: "facility", approvalGroup: "na", useWardPattern: false };
+      // Day-only roles keep their own pattern in the ward.
+      const nights = config.shifts.some(
+        (s) => s.endDayOffset > 0 && r.allowedShifts.includes(s.code),
+      );
+      return { ...r, scope: "ward", approvalGroup: "ward", useWardPattern: nights };
+    }),
+  };
+}
+
 export function shiftIsUsed(config: SchedulingConfiguration, code: string) {
   return (
     config.patterns.some((p) => p.steps.some((s) => s.shift === code)) ||

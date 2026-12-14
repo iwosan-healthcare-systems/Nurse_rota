@@ -6,21 +6,8 @@ const { closeCompletedPeriod } = require("../lib/auto-close-period");
 const { recordConfiguredMissedShifts } = require("../lib/configured-missed-shifts");
 const { periodFor } = require("../lib/rota-periods");
 const { getShiftEndSettings } = require("../lib/shift-end-settings");
+const { unitGroupResolver } = require("../lib/role-groups");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
-
-// Mirrors lib/force-submit-rota.js's roleGroupOf, plus the "naday" bucket
-// approvals.tsx's own frontend copy also classifies — kept as its own copy
-// here per this codebase's existing convention (each file carries its own).
-function roleGroupOf(role) {
-  if (!role) return null;
-  if (/^matron$/i.test(role)) return "matron";
-  if (/^(head|coverage)\s*nurse$/i.test(role) || /^coverage\s*nurse\s*-\s*day$/i.test(role))
-    return "head";
-  if (/^porter(\s*-\s*day)?$/i.test(role)) return "porter";
-  if (/nurse\s*intern|intern\s*nurse/i.test(role)) return "intern";
-  if (/nurs(?:e|ing)\s*assistant\s*-\s*day/i.test(role)) return "naday";
-  return null;
-}
 
 router.post(
   "/increment-nurse-hours",
@@ -260,9 +247,10 @@ router.get(
       [nextPeriodStart],
     );
     const STAGE_RANK = { published: 1, cno_approved: 2, submitted: 3, draft: 4 };
+    const groupOf = await unitGroupResolver(pool);
     const unitStage = new Map(); // "facility|ward-or-roleGroup" -> most-advanced status for that unit
     for (const row of unitRows) {
-      const group = row.ward ? null : roleGroupOf(row.role);
+      const group = row.ward ? null : groupOf(row.role, row.facility);
       if (!row.ward && !group) continue; // unclassifiable role, skip defensively
       const rank = STAGE_RANK[row.status];
       if (!rank) continue; // ignore anything outside the 4 known stages

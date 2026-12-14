@@ -3,11 +3,13 @@
 // four legacy minimum columns only as a copy of those rules, refreshed whenever
 // the rules are saved, for the dashboard and the built-in generator.
 
+const { activeRequirements } = require("./assistant-schedule");
+
 // The legacy columns hold the Monday minimums of the morning and night shifts
 // (the Scheduling page also lists each ward's Monday minimum).
 function legacyMinimums(configuration, wardId) {
   const shifts = Array.isArray(configuration?.shifts) ? configuration.shifts : [];
-  const requirements = Array.isArray(configuration?.requirements) ? configuration.requirements : [];
+  const requirements = activeRequirements(configuration);
   const morning = shifts.find((s) => s.code === "M") ?? shifts.find((s) => s.endDayOffset === 0);
   const night = shifts.find((s) => s.code === "N") ?? shifts.find((s) => s.endDayOffset === 1);
   const monday = (shift, category) =>
@@ -33,9 +35,7 @@ function legacyMinimums(configuration, wardId) {
 // ward needs nobody for are left out.
 function staffingSummary(configuration, wardId) {
   const shifts = Array.isArray(configuration?.shifts) ? configuration.shifts : [];
-  const requirements = (
-    Array.isArray(configuration?.requirements) ? configuration.requirements : []
-  ).filter((r) => r.wardId === wardId);
+  const requirements = activeRequirements(configuration).filter((r) => r.wardId === wardId);
   return shifts
     .map((s) => {
       const range = (category) => {

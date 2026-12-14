@@ -2,6 +2,7 @@ import { AlertTriangle, CheckCircle2, CircleDashed } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
+  assistantsSeparate,
   hoursLabel,
   type ConfigurationValidation,
   type SchedulingConfiguration,
@@ -57,6 +58,7 @@ export function SchedulingReviewTab({
   onValidate: () => void;
   onGoTo: (tab: SchedulingTab | "check") => void;
 }) {
+  const separate = assistantsSeparate(config);
   const pattern = (id: string) => config.patterns.find((p) => p.id === id)?.name ?? "—";
   const shiftName = (code: string) => config.shifts.find((s) => s.code === code)?.name ?? code;
   const review = config.roles.filter((r) => r.requiresReview);
@@ -190,7 +192,11 @@ export function SchedulingReviewTab({
             {wards.map((w) => {
               const policy = config.wardPolicies.find((p) => p.wardId === w.id);
               const monday = config.requirements.filter(
-                (r) => r.wardId === w.id && r.weekday === 1 && r.minimum > 0,
+                (r) =>
+                  r.wardId === w.id &&
+                  r.weekday === 1 &&
+                  r.minimum > 0 &&
+                  !(separate && r.category === "na"),
               );
               const byShift = config.shifts
                 .map((s) => {
@@ -213,7 +219,7 @@ export function SchedulingReviewTab({
                     ? "no ward patterns set"
                     : policy.fixedWeeklyPatternId
                       ? `whole ward works ${pattern(policy.fixedWeeklyPatternId)}`
-                      : `nurses ${pattern(policy.patternId)}, assistants ${pattern(policy.naPatternId)}`}
+                      : `nurses ${pattern(policy.patternId)}${separate ? "" : `, assistants ${pattern(policy.naPatternId)}`}`}
                   {byShift.length ? `; needs ${list(byShift)} (Monday)` : "; no minimum staffing"}.
                 </li>
               );

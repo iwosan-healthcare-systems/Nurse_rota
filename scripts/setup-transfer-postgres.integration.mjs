@@ -94,6 +94,9 @@ test("a hospital's setup exports and imports into another hospital", async (t) =
         `INSERT INTO wards(name,facility,min_morning_nurses,min_morning_na,min_night_nurses,min_night_na,locum_eligible)
          VALUES ('ICU','Main',3,1,2,1,true),('Theatre','Main',2,0,1,0,false),('Clinic','Annex',1,0,0,0,false)`,
       );
+      await app.query("UPDATE wards SET locum_questions = $1 WHERE name = 'ICU'", [
+        JSON.stringify([{ id: "beds", question: "Beds open?", type: "number", required: true }]),
+      ]);
       await app.query(
         "INSERT INTO leave_entitlement_overrides(scope,role,type,days) VALUES ('role','nurse','Annual',25),('role','porter','Annual',10)",
       );
@@ -167,11 +170,19 @@ test("a hospital's setup exports and imports into another hospital", async (t) =
       assert.deepEqual(result.sites, [{ facility: "Main", saved: true }]);
       const wards = (
         await inTarget(() =>
-          app.query("SELECT id,name,facility,min_morning_nurses,locum_eligible FROM wards"),
+          app.query(
+            "SELECT id,name,facility,min_morning_nurses,locum_eligible,locum_questions FROM wards",
+          ),
         )
       ).rows;
       assert.equal(wards.length, 3);
       assert.equal(wards.find((w) => w.name === "ICU").locum_eligible, true);
+      assert.equal(
+        wards.find((w) => w.name === "ICU").locum_questions[0].question,
+        "Beds open?",
+        "A ward's own locum questions travel with it",
+      );
+      assert.equal(wards.find((w) => w.name === "Theatre").locum_questions, null);
       assert.equal(
         wards.find((w) => w.name === "ICU").min_morning_nurses,
         3,

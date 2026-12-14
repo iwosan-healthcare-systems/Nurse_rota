@@ -35,6 +35,7 @@ import {
   type AssessmentField,
   type UnitKind,
 } from "@/lib/ward-assessment";
+import type { LocumAnswer, WardQuestions } from "@/lib/locum-questions";
 
 // New request form fields; the ward assessment answers depend on the ward.
 type NewLocumRequest = {
@@ -44,6 +45,7 @@ type NewLocumRequest = {
   ward: string;
   nurses_needed: number;
   role_needed: string;
+  assessment_answers?: Record<string, string>;
 } & Partial<Record<AssessmentField, number>>;
 
 export const Route = createFileRoute("/_app/locum")({
@@ -80,7 +82,8 @@ type LocumRequest = {
   shift_starts_at?: string | null;
   facility: string;
   ward: string;
-  nurses_in_ward: number;
+  nurses_in_ward: number | null;
+  assessment_answers?: LocumAnswer[] | null;
   ventilated_patients: number | null;
   hdu_nurses: number | null;
   unit_kind?: UnitKind | null;
@@ -316,9 +319,14 @@ function LocumPage() {
     queryKey: ["wards-simple"],
     staleTime: 5 * 60 * 1000,
     queryFn: () =>
-      api.get<{ id: string; name: string; facility: string | null; locum_eligible: boolean }[]>(
-        "/wards",
-      ),
+      api.get<
+        ({
+          id: string;
+          name: string;
+          facility: string | null;
+          locum_eligible: boolean;
+        } & WardQuestions)[]
+      >("/wards"),
   });
 
   const eligibleWards = wards.filter((w) => w.locum_eligible);
@@ -327,26 +335,13 @@ function LocumPage() {
   // ── Action handlers ───────────────────────────────────────────────────────────
 
   async function handleCreate(form: NewLocumRequest) {
-    const req = await api.post<LocumRequest>("/locum/requests", {
+    // The server sends the reviewers their bell notification and email.
+    await api.post<LocumRequest>("/locum/requests", {
       ...form,
       status: "pending",
       requested_by: user!.id,
       requested_by_name: fullName ?? user!.email ?? "Unknown",
     });
-
-    const cnoUsers = await api.get<{ user_id: string }[]>("/user-roles?role=cno").catch(() => []);
-    if (cnoUsers.length) {
-      await api
-        .post(
-          "/notifications/upsert",
-          cnoUsers.map((u) => ({
-            user_id: u.user_id,
-            notif_key: `locum_review_${req.id}`,
-            is_read: false,
-          })),
-        )
-        .catch(() => {});
-    }
 
     await logAudit(
       "Locum shift requested",
@@ -1384,11 +1379,26 @@ function RequestCard({
   );
 }
 
-function StatBox({ icon, label, value }: { icon: React.ReactNode; label: string; value: number }) {
+function StatBox({
+  icon,
+  label,
+  value,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: number | string;
+}) {
   return (
     <div className="flex flex-col items-center gap-1 rounded-md border bg-muted/30 p-3 text-center">
       <div className="text-muted-foreground">{icon}</div>
-      <p className="text-lg font-bold">{value}</p>
+      <p
+        className={cn(
+          "font-bold break-words",
+          typeof value === "string" && value.length > 12 ? "text-sm font-medium" : "text-lg",
+        )}
+      >
+        {value}
+      </p>
       <p className="text-[10px] text-muted-foreground leading-tight">{label}</p>
     </div>
   );
@@ -1396,18 +1406,27 @@ function StatBox({ icon, label, value }: { icon: React.ReactNode; label: string;
 
 // ── Create request modal ──────────────────────────────────────────────────────
 
+// Roles a locum can be requested for, where the hospital uses them.
+const LOCUM_ROLES = [
+  { key: "nurse", name: "Nurse" },
+  { key: "nursing_assistant", name: "Nursing Assistant" },
+  { key: "porter", name: "Porter" },
+  { key: "surgical_nurse", name: "Surgical Nurse" },
+];
+
 function CreateRequestModal({
   wards,
   lockedFacility,
   onClose,
   onSubmit,
 }: {
-  wards: { name: string; facility: string | null }[];
+  wards: ({ name: string; facility: string | null } & WardQuestions)[];
   lockedFacility: string | null;
   onClose: () => void;
   onSubmit: (form: NewLocumRequest) => Promise<void>;
 }) {
-  const locumApprover = useAuth().approverName("approve_locum");
+  const { approverName, hospitalHasRole } = useAuth();
+  const locumApprover = approverName("approve_locum");
   // Derive unique facility list from the filtered wards prop
   const facilities = [...new Set(wards.map((w) => w.facility).filter(Boolean))] as string[];
 
@@ -1418,12 +1437,16 @@ function CreateRequestModal({
   const [ward, setWard] = useState("");
   const [roleNeeded, setRoleNeeded] = useState("Nurse");
   const [answers, setAnswers] = useState<Partial<Record<AssessmentField, string>>>({});
-  // Only the questions for the selected ward's own unit type(s).
-  const questions = ward ? assessmentQuestionsFor(ward) : [];
+  const [ownAnswers, setOwnAnswers] = useState<Record<string, string>>({});
   const [nursesNeeded, setNursesNeeded] = useState("1");
 
   // Wards available for the selected facility
   const facilityWards = wards.filter((w) => w.facility === facility);
+  // The ward's own questions (Wards page), or Lagoon's original ones: only the
+  // questions for the selected ward's own unit type(s).
+  const selectedWard = facilityWards.find((w) => w.name === ward);
+  const questions = selectedWard?.original_locum_questions ? assessmentQuestionsFor(ward) : [];
+  const ownQuestions = selectedWard?.locum_questions ?? [];
 
   // Shift choices come from the facility's activated configuration for the date.
   const { data: shiftOptions = [] } = useQuery({
@@ -1450,7 +1473,10 @@ function CreateRequestModal({
     if (!shiftDate || !facility) return toast.error("Please select a facility.");
     if (!ward) return toast.error("Please select a ward.");
     if (!selectedShift) return toast.error("No shifts are available for this date.");
-    if (questions.some((q) => !answers[q.field]))
+    if (
+      questions.some((q) => !answers[q.field]) ||
+      ownQuestions.some((q) => q.required && !ownAnswers[q.id]?.trim())
+    )
       return toast.error("Please answer all assessment questions.");
     if (!nursesNeeded || parseInt(nursesNeeded) < 1)
       return toast.error("Number of nurses needed must be at least 1.");
@@ -1462,6 +1488,13 @@ function CreateRequestModal({
         facility,
         ward,
         ...Object.fromEntries(questions.map((q) => [q.field, parseInt(answers[q.field]!)])),
+        ...(ownQuestions.length
+          ? {
+              assessment_answers: Object.fromEntries(
+                ownQuestions.map((q) => [q.id, ownAnswers[q.id] ?? ""]),
+              ),
+            }
+          : {}),
         nurses_needed: parseInt(nursesNeeded),
         role_needed: roleNeeded,
       });
@@ -1559,10 +1592,11 @@ function CreateRequestModal({
               onChange={(e) => setRoleNeeded(e.target.value)}
               required
             >
-              <option value="Nurse">Nurse</option>
-              <option value="Nursing Assistant">Nursing Assistant</option>
-              <option value="Porter">Porter</option>
-              <option value="Surgical Nurse">Surgical Nurse</option>
+              {LOCUM_ROLES.filter((r) => hospitalHasRole(r.key)).map((r) => (
+                <option key={r.key} value={r.name}>
+                  {r.name}
+                </option>
+              ))}
             </select>
           </Field>
 
@@ -1590,6 +1624,37 @@ function CreateRequestModal({
           <p className="text-sm text-muted-foreground">
             Choose a ward to see its assessment questions.
           </p>
+        ) : !questions.length && !ownQuestions.length ? (
+          <p className="text-sm text-muted-foreground">This ward has no assessment questions.</p>
+        ) : ownQuestions.length ? (
+          ownQuestions.map((q) => (
+            <Field key={q.id} label={`${q.question}${q.required ? " *" : " (optional)"}`}>
+              {q.type === "yes_no" ? (
+                <select
+                  className={inp}
+                  aria-label={q.question}
+                  required={q.required}
+                  value={ownAnswers[q.id] ?? ""}
+                  onChange={(e) => setOwnAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
+                >
+                  <option value="">Select…</option>
+                  <option value="yes">Yes</option>
+                  <option value="no">No</option>
+                </select>
+              ) : (
+                <input
+                  type={q.type === "number" ? "number" : "text"}
+                  min={q.type === "number" ? 0 : undefined}
+                  step={q.type === "number" ? 1 : undefined}
+                  maxLength={q.type === "text" ? 500 : undefined}
+                  required={q.required}
+                  className={inp}
+                  value={ownAnswers[q.id] ?? ""}
+                  onChange={(e) => setOwnAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
+                />
+              )}
+            </Field>
+          ))
         ) : (
           questions.map((q) => (
             <Field key={q.field} label={q.question}>
