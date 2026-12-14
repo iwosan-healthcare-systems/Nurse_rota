@@ -6,21 +6,15 @@ import { ShieldCheck } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
 import { formatDistanceToNow } from "date-fns";
 import { useAuth } from "@/lib/auth-context";
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { readableAudit, type AuditEntry, type AuditRefs } from "@/lib/audit-text";
+import { DEFAULT_CAPABILITIES } from "@/lib/capability-definitions";
+import { ROLE_GROUP_LABELS, type RoleGroup } from "@/lib/role-groups";
 import { Pagination, usePagination } from "@/components/Pagination";
 
 export const Route = createFileRoute("/_app/audit")({
   component: AuditPage,
 });
-
-type Log = {
-  id: string;
-  actor_name: string | null;
-  actor_role: string | null;
-  action: string;
-  target: string | null;
-  created_at: string;
-};
 
 function AuditPage() {
   const { canViewAudit } = useAuth();
@@ -37,17 +31,45 @@ function AuditPage() {
 function AuditContent() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  const [technical, setTechnical] = useState(false);
+  const { roleLabel } = useAuth();
 
-  const { data: logs = [], isLoading } = useQuery({
+  const { data, isLoading } = useQuery({
     queryKey: ["audit"],
-    queryFn: () => api.get<Log[]>("/audit-logs"),
+    queryFn: () => api.get<{ logs: AuditEntry[]; refs: AuditRefs }>("/audit-logs"),
   });
+  const entries = useMemo(
+    () =>
+      readableAudit(data?.logs ?? [], data?.refs ?? {}, {
+        role: roleLabel,
+        permission: (key) => DEFAULT_CAPABILITIES.find((c) => c.key === key)?.label ?? key,
+        group: (key) => ROLE_GROUP_LABELS[key as RoleGroup],
+      }),
+    [data, roleLabel],
+  );
+  const logs = technical ? entries : entries.filter((e) => !e.technical);
 
   const { pageItems, totalPages } = usePagination(logs, pageSize, page);
 
   return (
     <div>
-      <PageHeader title="Audit Log" subtitle="Immutable record of edits, approvals & overrides" />
+      <PageHeader
+        title="Audit Log"
+        subtitle="Who did what, and when. Entries cannot be edited or deleted."
+        actions={
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={technical}
+              onChange={(e) => {
+                setTechnical(e.target.checked);
+                setPage(1);
+              }}
+            />
+            Show technical details
+          </label>
+        }
+      />
 
       {isLoading ? (
         <p className="text-sm text-muted-foreground py-12 text-center">Loading…</p>
@@ -67,18 +89,30 @@ function AuditContent() {
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm">
-                    <span className="font-semibold">{e.actor_name ?? "Unknown"}</span>
-                    {e.actor_role && (
-                      <span className="text-muted-foreground"> · {e.actor_role}</span>
-                    )}
+                    <span className="font-semibold">{e.who}</span>
+                    {e.role && <span className="text-muted-foreground"> · {e.role}</span>}
                   </p>
-                  <p className="text-sm text-muted-foreground">
-                    {e.action}
-                    {e.target ? ` — ${e.target}` : ""}
-                  </p>
+                  <p className="text-sm">{e.title}</p>
+                  {e.detail && (
+                    <p className="text-sm text-muted-foreground break-words">{e.detail}</p>
+                  )}
+                  {technical && (
+                    <p className="mt-1 text-xs text-muted-foreground/80 break-all">
+                      Recorded as: {e.original}
+                    </p>
+                  )}
                 </div>
                 <div className="text-right text-xs text-muted-foreground tabular-nums shrink-0">
-                  {formatDistanceToNow(new Date(e.created_at), { addSuffix: true })}
+                  <div>{formatDistanceToNow(new Date(e.created_at), { addSuffix: true })}</div>
+                  <div>
+                    {new Date(e.created_at).toLocaleString("en-GB", {
+                      day: "numeric",
+                      month: "short",
+                      year: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </div>
                 </div>
               </div>
             ))}

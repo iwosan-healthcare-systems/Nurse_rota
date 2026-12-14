@@ -821,6 +821,17 @@ test("hospital row-level security isolates tenant data", async (t) => {
       },
     );
 
+    await t.test("audit entries never name another hospital's records", async () => {
+      const { auditRefs } = require("./lib/audit-refs");
+      const inLagoon = (fn) => tenant.runInHospital(LAGOON, fn, null);
+      const { id, name } = (await inLagoon(() => app.query("SELECT id, name FROM nurses LIMIT 1")))
+        .rows[0];
+      const entry = [{ target: id }, { target: LAGOON }];
+      const own = await inLagoon(() => auditRefs(app, entry));
+      assert.equal(own[id].label, name);
+      assert.equal(own[LAGOON].label, "Iwosan Lagoon Hospital");
+      assert.deepEqual(await tenant.runInHospital(other, () => auditRefs(app, entry), null), {});
+    });
     await t.test("background tasks run once per hospital in its context", async () => {
       const seen = [];
       await tenant.forEachHospital(app, async (hospital) => {

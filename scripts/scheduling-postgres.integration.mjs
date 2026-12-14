@@ -4577,6 +4577,18 @@ async function scenarios(t) {
           { code: "EVE", name: "Evening", start: "13:00", end: "21:00" },
         ]);
 
+        // The Audit Log page names the records its entries mention by id.
+        const { auditRefs } = require("./lib/audit-refs");
+        const { rows: logged } = await pool.query(
+          "SELECT target FROM audit_logs WHERE action = 'Active configuration generated' ORDER BY created_at DESC LIMIT 1",
+        );
+        const refs = await auditRefs(pool, [...logged, { target: null }, { target: `x ${admin}` }]);
+        const run = logged[0].target.match(/run ([0-9a-f-]{36})/)[1];
+        assert.equal(refs[run].label, "Other");
+        assert.equal(refs[run].start, next.start);
+        assert.ok(refs[run].end > next.start);
+        assert.ok(refs[admin].label);
+
         // Nursing assistants on a separate schedule: one group for the whole site,
         // without a ward, from the period the rules apply to.
         const {

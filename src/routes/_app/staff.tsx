@@ -522,9 +522,10 @@ function StaffPage() {
     mutationFn: (id: string) => api.del(`/nurses/${id}`),
     onSuccess: async (_, id) => {
       toast.success("Nurse removed");
+      const removed = nurses.find((n) => n.id === id);
       qc.invalidateQueries({ queryKey: ["nurses"] });
       qc.invalidateQueries({ queryKey: ["assignments"] });
-      logAudit("Removed nurse", id);
+      logAudit("Removed nurse", removed?.name ?? id);
     },
     onError: (e: Error) => toast.error(e.message),
   });

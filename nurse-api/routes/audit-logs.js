@@ -1,6 +1,7 @@
 const router = require("express").Router();
 const pool = require("../db");
 const { requireCapability } = require("../middleware/capability");
+const { auditRefs } = require("../lib/audit-refs");
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
 router.get(
@@ -33,7 +34,8 @@ router.get(
        ORDER BY al.created_at DESC LIMIT 500`,
       params,
     );
-    res.json(rows);
+    // Names for the ids older entries were stored with; the entries stay as written.
+    res.json({ logs: rows, refs: await auditRefs(pool, rows) });
   }),
 );
 
