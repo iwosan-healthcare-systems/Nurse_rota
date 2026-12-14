@@ -2,6 +2,7 @@
 // nursing assistants ("na") where a site schedules them separately) for a staff role. An activated configuration's role approvalGroup is authoritative;
 // facilities without one keep the legacy role-name matching.
 const legacy = require("./auto-schedule.generated");
+const { isAssistantRole } = require("./assistant-schedule");
 
 function legacyRoleGroup(role) {
   if (legacy.isMatron(role)) return "matron";
@@ -13,9 +14,12 @@ function legacyRoleGroup(role) {
 
 function snapshotRoleGroups(configuration) {
   const groups = {};
-  for (const role of configuration?.roles ?? [])
+  for (const role of configuration?.roles ?? []) {
+    // Assistants not tied to a ward always have their own rota.
+    const separate = role.scope === "facility" && isAssistantRole(role);
     groups[role.name.trim().toLowerCase()] =
-      role.approvalGroup === "ward" ? null : role.approvalGroup;
+      role.approvalGroup !== "ward" ? role.approvalGroup : separate ? "na" : null;
+  }
   return groups;
 }
 

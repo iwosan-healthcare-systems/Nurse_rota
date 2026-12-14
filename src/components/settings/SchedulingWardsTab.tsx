@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
-  assistantsSeparate,
   WEEKDAYS,
   setRequirement,
+  wardsNeedAssistants,
   type SchedulingConfiguration,
   type StaffingRequirement,
   type WardPolicy,
@@ -41,7 +41,7 @@ export function SchedulingWardsTab({
   const ward = wards.find((w) => w.id === wardId) ?? wards[0];
   // Assistants on a separate schedule are not part of any ward's rota. Their saved
   // ward settings are kept, hidden, for switching back.
-  const separate = assistantsSeparate(config);
+  const separate = !wardsNeedAssistants(config);
   const categories = separate ? (["nurse"] as const) : (["nurse", "na"] as const);
   const policy = config.wardPolicies.find((w) => w.wardId === ward.id);
   const weekly = config.patterns.filter((p) => p.kind === "weekly");
@@ -82,14 +82,14 @@ export function SchedulingWardsTab({
     <div className="space-y-4">
       <TabIntro title="Step 4 · Ward requirements">
         <p>
-          For each ward, the pattern its staff follow and how many nurses and nursing assistants it
-          needs on each shift. Shortfalls never stop a rota; they are listed in Approvals and on
-          printouts.
+          For each ward, the pattern its staff follow and how many{" "}
+          {separate ? "nurses" : "nurses and nursing assistants"} it needs on each shift. Shortfalls
+          never stop a rota; they are listed in Approvals and on printouts.
         </p>
         {separate && (
           <p>
-            Nursing assistants are on a separate schedule (Staff roles), so wards here list nurses
-            only.
+            Nursing assistants are not tied to wards at this site (Staff roles), so only nurses need
+            a minimum here.
           </p>
         )}
       </TabIntro>

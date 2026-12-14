@@ -278,12 +278,23 @@ export function renameShift(
       : {}),
   };
 }
-/** True when nursing assistants are on one schedule of their own instead of with
- * their wards. Mirrors nurse-api/lib/assistant-schedule.js. */
+// Nursing assistants: with their wards, or on one schedule of their own.
+// Mirrors nurse-api/lib/assistant-schedule.js.
+
+/** Roles made facility-wide before the separate schedule existed lost their "na"
+ * category, so assistants are also recognised by name. */
+export const isAssistantRole = (role: Pick<SchedulingRole, "category" | "name">) =>
+  role.category === "na" || /nurs(e|ing)\s*assistant/i.test(role.name);
+
+/** True when no nursing assistant role is tied to wards. */
 export function assistantsSeparate(config: SchedulingConfiguration) {
-  const roles = config.roles.filter((r) => r.category === "na");
+  const roles = config.roles.filter(isAssistantRole);
   return roles.length > 0 && roles.every((r) => r.scope === "facility");
 }
+
+/** Wards need a nursing assistant minimum only while an assistant role is tied to them. */
+export const wardsNeedAssistants = (config: SchedulingConfiguration) =>
+  config.roles.some((r) => r.category === "na" && r.scope === "ward");
 
 /** Put every nursing assistant role on one separate schedule, or back in the wards. */
 export function setAssistantsSeparate(
@@ -293,13 +304,26 @@ export function setAssistantsSeparate(
   return {
     ...config,
     roles: config.roles.map((r) => {
-      if (r.category !== "na") return r;
-      if (separate) return { ...r, scope: "facility", approvalGroup: "na", useWardPattern: false };
+      if (!isAssistantRole(r)) return r;
+      if (separate)
+        return {
+          ...r,
+          category: "na",
+          scope: "facility",
+          approvalGroup: "na",
+          useWardPattern: false,
+        };
       // Day-only roles keep their own pattern in the ward.
       const nights = config.shifts.some(
         (s) => s.endDayOffset > 0 && r.allowedShifts.includes(s.code),
       );
-      return { ...r, scope: "ward", approvalGroup: "ward", useWardPattern: nights };
+      return {
+        ...r,
+        category: "na",
+        scope: "ward",
+        approvalGroup: "ward",
+        useWardPattern: nights,
+      };
     }),
   };
 }

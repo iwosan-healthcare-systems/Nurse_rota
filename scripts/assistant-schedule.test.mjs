@@ -9,10 +9,7 @@ const {
   validateConfiguration,
 } = require("../nurse-api/lib/scheduling-configuration.js");
 const { generateConfiguredPreview } = require("../nurse-api/lib/configured-scheduler.js");
-const {
-  assistantsSeparate,
-  activeRequirements,
-} = require("../nurse-api/lib/assistant-schedule.js");
+const { activeRequirements } = require("../nurse-api/lib/assistant-schedule.js");
 const { staffingSummary } = require("../nurse-api/lib/ward-staffing.js");
 const {
   snapshotRoleGroups,
@@ -74,7 +71,7 @@ test("a separate schedule spreads assistants across the site and frees wards of 
   const separate = client.setAssistantsSeparate(tied, true);
   assert.deepEqual(validateConfiguration(separate, wards), { valid: true, errors: [] });
   assert.equal(client.assistantsSeparate(separate), true);
-  assert.equal(assistantsSeparate(separate), true);
+  assert.equal(client.wardsNeedAssistants(separate), false);
   const result = preview(separate);
   const own = result.assignments.filter(isAssistant);
   assert.ok(own.length && own.every((a) => a.wardId === null));
@@ -91,6 +88,24 @@ test("a separate schedule spreads assistants across the site and frees wards of 
   assert.ok(activeRequirements(separate).every((r) => r.category === "nurse"));
   assert.ok(staffingSummary(separate, wards[0].id).every((s) => s.na.max === 0));
   assert.deepEqual(client.setAssistantsSeparate(separate, false), tied);
+});
+
+test("assistants set across the facility before this option count as separate", () => {
+  // The older per-role choice also cleared the category and kept the ward group.
+  const older = {
+    ...tied,
+    roles: tied.roles.map((r) =>
+      r.category === "na"
+        ? { ...r, scope: "facility", category: "none", useWardPattern: false }
+        : r,
+    ),
+  };
+  assert.equal(client.assistantsSeparate(older), true);
+  assert.equal(client.wardsNeedAssistants(older), false);
+  assert.ok(activeRequirements(older).every((r) => r.category === "nurse"));
+  assert.ok(!preview(older).diagnostics.some((d) => d.category === "na"));
+  assert.equal(snapshotRoleGroups(older)["nursing assistant"], "na", "They get their own rota");
+  assert.deepEqual(client.setAssistantsSeparate(older, false), tied);
 });
 
 test("day-only assistants keep their own pattern when tied back to wards", () => {

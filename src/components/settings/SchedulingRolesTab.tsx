@@ -3,6 +3,7 @@ import { Lock, Plus, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   assistantsSeparate,
+  isAssistantRole,
   setAssistantsSeparate,
   type SchedulingConfiguration,
   type SchedulingRole,
@@ -183,11 +184,15 @@ export function SchedulingRolesTab({
                   editRole(r.id, {
                     scope,
                     ...(scope === "facility"
-                      ? r.category === "na"
-                        ? { useWardPattern: false, approvalGroup: "na" as const }
+                      ? isAssistantRole(r)
+                        ? {
+                            useWardPattern: false,
+                            category: "na" as const,
+                            approvalGroup: "na" as const,
+                          }
                         : { useWardPattern: false, category: "none" as const }
-                      : r.approvalGroup === "na"
-                        ? { approvalGroup: "ward" as const }
+                      : isAssistantRole(r)
+                        ? { category: "na" as const, approvalGroup: "ward" as const }
                         : {}),
                   })
                 }
@@ -401,7 +406,7 @@ export function SchedulingRolesTab({
           </Button>
         </div>
       )}
-      {config.roles.some((r) => r.category === "na") && (
+      {config.roles.some(isAssistantRole) && (
         <div className="space-y-3 rounded-xl border bg-card p-4">
           <div>
             <h3 className="font-semibold">Nursing assistants' schedule</h3>

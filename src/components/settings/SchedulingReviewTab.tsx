@@ -2,8 +2,8 @@ import { AlertTriangle, CheckCircle2, CircleDashed } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
-  assistantsSeparate,
   hoursLabel,
+  wardsNeedAssistants,
   type ConfigurationValidation,
   type SchedulingConfiguration,
   type SchedulingTab,
@@ -58,7 +58,7 @@ export function SchedulingReviewTab({
   onValidate: () => void;
   onGoTo: (tab: SchedulingTab | "check") => void;
 }) {
-  const separate = assistantsSeparate(config);
+  const separate = !wardsNeedAssistants(config);
   const pattern = (id: string) => config.patterns.find((p) => p.id === id)?.name ?? "—";
   const shiftName = (code: string) => config.shifts.find((s) => s.code === code)?.name ?? code;
   const review = config.roles.filter((r) => r.requiresReview);
