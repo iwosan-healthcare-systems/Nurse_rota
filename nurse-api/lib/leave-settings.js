@@ -22,6 +22,7 @@ async function getSickEmergencyMaxDays() {
 // must match what was already in effect — 0 would silently remove the
 // 24-hour protection the moment this setting went live.
 const DEFAULT_SHIFT_SWITCH_MIN_NOTICE_HOURS = 24;
+const DEFAULT_LOCUM_MIN_NOTICE_HOURS = 0;
 
 async function getShiftSwitchMinNoticeHours() {
   const { rows } = await pool.query(
@@ -31,9 +32,19 @@ async function getShiftSwitchMinNoticeHours() {
   return Number.isFinite(value) && value >= 0 ? value : DEFAULT_SHIFT_SWITCH_MIN_NOTICE_HOURS;
 }
 
+async function getLocumMinNoticeHours() {
+  const { rows } = await pool.query(
+    "SELECT value FROM portal_settings WHERE key = 'locum_min_notice_hours'",
+  );
+  const value = Number(rows[0]?.value);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_LOCUM_MIN_NOTICE_HOURS;
+}
+
 module.exports = {
   getSickEmergencyMaxDays,
   DEFAULT_SICK_EMERGENCY_MAX_DAYS,
   getShiftSwitchMinNoticeHours,
   DEFAULT_SHIFT_SWITCH_MIN_NOTICE_HOURS,
+  getLocumMinNoticeHours,
+  DEFAULT_LOCUM_MIN_NOTICE_HOURS,
 };

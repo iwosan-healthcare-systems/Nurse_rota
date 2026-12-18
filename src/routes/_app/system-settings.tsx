@@ -230,6 +230,10 @@ function SystemSettingsPage() {
   const [switchMinNoticeDraft, setSwitchMinNoticeDraft] = useState(24);
   const [switchMinNoticeEditing, setSwitchMinNoticeEditing] = useState(false);
   const [switchMinNoticeSaving, setSwitchMinNoticeSaving] = useState(false);
+  const [locumMinNoticeHours, setLocumMinNoticeHours] = useState(0);
+  const [locumMinNoticeDraft, setLocumMinNoticeDraft] = useState(0);
+  const [locumMinNoticeEditing, setLocumMinNoticeEditing] = useState(false);
+  const [locumMinNoticeSaving, setLocumMinNoticeSaving] = useState(false);
 
   // Which leave types get one extra grace day before auto-decline (they can
   // legitimately be filed same-day or after the fact).
@@ -313,6 +317,12 @@ function SystemSettingsPage() {
       .get<{ value: number }>("/portal-settings/shift_switch_min_notice_hours")
       .then(({ value }) => {
         if (typeof value === "number" && value >= 0) setSwitchMinNoticeHours(value);
+      })
+      .catch(() => {});
+    api
+      .get<{ value: number }>("/portal-settings/locum_min_notice_hours")
+      .then(({ value }) => {
+        if (typeof value === "number" && value >= 0) setLocumMinNoticeHours(value);
       })
       .catch(() => {});
     api
@@ -449,6 +459,24 @@ function SystemSettingsPage() {
       toast.error("Failed to save: " + (e instanceof Error ? e.message : "Unknown error"));
     } finally {
       setSwitchMinNoticeSaving(false);
+    }
+  }
+
+  async function saveLocumMinNotice() {
+    if (!Number.isInteger(locumMinNoticeDraft) || locumMinNoticeDraft < 0 || locumMinNoticeDraft > 720) {
+      toast.error("Must be a whole number between 0 and 720 hours");
+      return;
+    }
+    setLocumMinNoticeSaving(true);
+    try {
+      await api.put("/portal-settings/locum_min_notice_hours", { value: locumMinNoticeDraft });
+      setLocumMinNoticeHours(locumMinNoticeDraft);
+      setLocumMinNoticeEditing(false);
+      toast.success("Locum minimum notice saved");
+    } catch (e) {
+      toast.error("Failed to save: " + (e instanceof Error ? e.message : "Unknown error"));
+    } finally {
+      setLocumMinNoticeSaving(false);
     }
   }
 
@@ -1286,6 +1314,27 @@ function SystemSettingsPage() {
                     >
                       <Pencil className="h-3.5 w-3.5" /> Edit
                     </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="px-5 py-4 flex items-center gap-4">
+                <Timer className="h-4 w-4 text-muted-foreground shrink-0" />
+                <div className="flex-1">
+                  <p className="text-sm font-medium">Locum request minimum notice</p>
+                  <p className="text-xs text-muted-foreground mt-0.5">How many hours before the shift a locum request must be made. Set to 0 to allow requests with no minimum notice.</p>
+                </div>
+                {locumMinNoticeEditing ? (
+                  <div className="flex items-center gap-2">
+                    <input type="number" min={0} max={720} value={locumMinNoticeDraft} onChange={(e) => setLocumMinNoticeDraft(Number(e.target.value))} className="w-20 h-8 px-2 rounded-md border text-sm text-right focus:outline-none focus:ring-2 focus:ring-ring" />
+                    <span className="text-xs text-muted-foreground">hours</span>
+                    <button type="button" onClick={() => setLocumMinNoticeEditing(false)} disabled={locumMinNoticeSaving} className="h-8 px-3 rounded-md border bg-card text-xs hover:bg-muted disabled:opacity-50">Cancel</button>
+                    <button type="button" onClick={saveLocumMinNotice} disabled={locumMinNoticeSaving} className="h-8 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium disabled:opacity-50">{locumMinNoticeSaving ? "Saving…" : "Save"}</button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-3">
+                    <span className="text-sm font-semibold tabular-nums">{locumMinNoticeHours === 0 ? "No minimum" : `${locumMinNoticeHours} hour(s)`}</span>
+                    <button type="button" onClick={() => { setLocumMinNoticeDraft(locumMinNoticeHours); setLocumMinNoticeEditing(true); }} className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border bg-card text-xs hover:bg-muted"><Pencil className="h-3.5 w-3.5" /> Edit</button>
                   </div>
                 )}
               </div>

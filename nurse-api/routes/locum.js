@@ -1,6 +1,7 @@
 const { claimLocum } = require("../lib/claim-locum");
 const { locumShiftOptions } = require("../lib/locum-shift-options");
 const { readAssessment, ASSESSMENT_FIELDS } = require("../lib/ward-assessment");
+const { getLocumMinNoticeHours } = require("../lib/leave-settings");
 const { wardQuestions, readAnswers } = require("../lib/locum-questions");
 const router = require("express").Router();
 const pool = require("../db");
@@ -170,6 +171,9 @@ router.post(
       return res
         .status(422)
         .json({ error: `Shift ${shift} is not available for ${facility} on this date` });
+    const minNoticeHours = await getLocumMinNoticeHours();
+    if (Date.parse(option.startsAt) - Date.now() < minNoticeHours * 3600000)
+      return res.status(400).json({ error: `Locum requests require at least ${minNoticeHours} hours' notice` });
 
     const nursesNeeded = parseInt(req.body.nurses_needed, 10) || 1;
     const { rows } = await pool.query(

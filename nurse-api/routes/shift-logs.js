@@ -164,9 +164,32 @@ router.post(
       !is_swap && !is_leave
         ? await configuredAttendanceDefinition(pool, resolvedNurseId, shift_date, shift_type)
         : null;
-    const attendance = definition
+    let attendance = definition
       ? configuredStart(definition, req.body, { admin: isAdmin })
       : null;
+
+    // If a locum accepted after the scheduled start, credit from that scheduled
+    // start. Locums accepted beforehand retain the normal attendance calculation.
+    if (is_locum && locum_request_id) {
+      const { rows: [claim] } = await pool.query(
+        `SELECT lr.shift_starts_at, li.responded_at
+         FROM locum_requests lr
+         JOIN locum_invites li ON li.locum_request_id = lr.id
+         WHERE lr.id = $1 AND li.nurse_id = $2 AND li.status = 'accepted'`,
+        [locum_request_id, resolvedNurseId],
+      );
+      const scheduledStart = Date.parse(claim?.shift_starts_at);
+      const acceptedAt = Date.parse(claim?.responded_at);
+      if (claim && Number.isFinite(scheduledStart) && Number.isFinite(acceptedAt) && acceptedAt > scheduledStart) {
+        if (attendance) {
+          attendance = { ...attendance, started_at: new Date(scheduledStart).toISOString(), is_late: false, late_minutes: 0 };
+        } else {
+          started_at = new Date(scheduledStart).toISOString();
+          is_late = false;
+          late_minutes = 0;
+        }
+      }
+    }
 
     let rows;
     try {
